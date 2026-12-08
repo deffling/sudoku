@@ -70,6 +70,7 @@
       hintXWingCol: 'X-Wing on {value} in columns {b1} and {b2} removes {value} from rows {c1} and {c2}.',
       hintThenPlace: '{step} Then place {value} in row {row}, column {col}.',
       noHint: 'No direct deduction is available yet.',
+      guideWaiting: 'I’ll offer another hint in a moment.',
       makingPuzzle: 'Making a puzzle…',
       companionIdle: 'Let’s take it one square at a time. Tap Guide if you need a hint.',
       companionWrong: 'A little mix-up! Check that row, column and box, then try again.',
@@ -162,6 +163,7 @@
       hintXWingCol: '第 {b1}、{b2} 列的 {value} 构成 X-Wing，可排除第 {c1}、{c2} 行其余格子的 {value}。',
       hintThenPlace: '{step}接着在第 {row} 行第 {col} 列填 {value}。',
       noHint: '目前还没有可以直接推导的数字。',
+      guideWaiting: '稍后我会再给你一个提示。',
       makingPuzzle: '正在生成题目…',
       companionIdle: '慢慢来，一格一格填。需要提示时，点“提示”就好。',
       companionWrong: '有个小差错！检查一下对应的行、列和宫，再试试看。',
@@ -809,6 +811,7 @@
       setStatus(t('solved'), true, 'celebrating', { key: 'solved' });
     } else if (guideMode) {
       clearGuideHintTimer();
+      setStatus(t('guideWaiting'), false, 'idle', { key: 'guideWaiting' });
       scheduleGuideHint();
     } else {
       setStatus('');
