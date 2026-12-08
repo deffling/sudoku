@@ -205,8 +205,15 @@ body:has(.sdk[open]) { overflow: hidden; }
   width: 100%; height: 100%; padding: 1px; background: var(--green-tint); color: var(--muted);
   font-size: max(7px, calc(var(--cell) / var(--note-cols) * 0.72)); font-weight: 500; line-height: 1;
 }
+.sdk-cell.sdk-hint-target .sdk-hint-candidates { inset: 3px; width: auto; height: auto; }
+.sdk-cell.sdk-hint-blocker .sdk-hint-candidates { inset: 2px; width: auto; height: auto; }
 .sdk-hint-candidates span { display: flex; align-items: center; justify-content: center; }
 .sdk-hint-candidates .sdk-hint-candidate-target { border-radius: 50%; background: var(--green); color: var(--ink); font-weight: 800; }
+.sdk-hint-candidates .sdk-hint-candidate-focus { border-radius: 50%; background: var(--green-line); color: var(--ink); font-weight: 700; }
+.sdk-hint-candidates .sdk-hint-candidate-elim {
+  border-radius: 50%; background: var(--error-bg); color: var(--error);
+  font-weight: 700; text-decoration: line-through;
+}
 .sdk-cell { position: relative; }
 .sdk-cell.sdk-focus-pulse { animation: sdk-focus-pulse 220ms ease-out; }
 @keyframes sdk-focus-pulse {

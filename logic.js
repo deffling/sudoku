@@ -184,9 +184,458 @@
     };
   }
 
+  function bitsToValues(mask, n) {
+    const out = [];
+    for (let v = 0; v < n; v++) if (mask & (1 << v)) out.push(v);
+    return out;
+  }
+
+  function buildUnits(geo) {
+    const { n, row, col, box } = geo;
+    const size = n * n;
+    const rows = Array.from({ length: n }, (_, r) => ({ type: 0, index: r, cells: [] }));
+    const cols = Array.from({ length: n }, (_, c) => ({ type: 1, index: c, cells: [] }));
+    const boxes = Array.from({ length: n }, (_, b) => ({ type: 2, index: b, cells: [] }));
+    for (let i = 0; i < size; i++) {
+      rows[row[i]].cells.push(i);
+      cols[col[i]].cells.push(i);
+      boxes[box[i]].cells.push(i);
+    }
+    return { rows, cols, boxes, all: [...rows, ...cols, ...boxes] };
+  }
+
+  // Checks if applying an elimination directly reveals a Naked or Hidden Single.
+  // Returns { valid, placement }.
+  function inspectElimination(options, eliminations, values, geo, units) {
+    const next = [...options];
+    let removedDigits = 0;
+    const affected = new Set();
+    for (const { index, mask } of eliminations) {
+      next[index] &= ~mask;
+      removedDigits |= mask;
+      affected.add(index);
+      if (values[index] < 0 && !next[index]) return { valid: false, placement: null };
+    }
+    // 1. Check if any eliminated cell dropped to a single candidate (Naked Single).
+    for (const { index } of eliminations) {
+      const m = next[index];
+      if (m && (m & (m - 1)) === 0) {
+        return {
+          valid: true,
+          placement: { kind: 'nakedSingle', index, value: Math.log2(m), unitType: null, unitIndex: null },
+        };
+      }
+    }
+    // 2. Check if any unit touching an affected cell now has a single spot for a removed digit (Hidden Single).
+    const candidateUnits = [];
+    const seenUnit = new Set();
+    for (const idx of affected) {
+      for (const u of [units.rows[geo.row[idx]], units.cols[geo.col[idx]], units.boxes[geo.box[idx]]]) {
+        const key = `${u.type}:${u.index}`;
+        if (!seenUnit.has(key)) {
+          seenUnit.add(key);
+          candidateUnits.push(u);
+        }
+      }
+    }
+    let found = null;
+    for (const unit of candidateUnits) {
+      for (let v = 0; v < geo.n; v++) {
+        const bit = 1 << v;
+        if (!(removedDigits & bit)) continue;
+        if (unit.cells.some(i => values[i] === v)) continue;
+        const locs = unit.cells.filter(i => values[i] < 0 && (next[i] & bit));
+        if (!locs.length) return { valid: false, placement: null };
+        if (locs.length === 1 && !found) {
+          found = { kind: 'hiddenSingle', index: locs[0], value: v, unitType: unit.type, unitIndex: unit.index };
+        }
+      }
+    }
+    return { valid: true, placement: found };
+  }
+
+  // Finds the next logical deduction on the board:
+  //   Tier 0: Naked Single, Hidden Single
+  //   Tier 1: Pointing Pair / Triple (Locked Candidates Type 1)
+  //   Tier 2: Box-Line Reduction / Claiming (Locked Candidates Type 2)
+  //   Tier 3: Naked Pair
+  //   Tier 4: Hidden Pair
+  //   Tier 5: Naked Triple
+  //   Tier 6: X-Wing
+  // Returns null if solved, clashing, contradicted, or no supported deduction exists.
+  function findHint(values, geo, opts = {}) {
+    const { selected = -1, skipSelected = false, eliminated = null } = opts;
+    const { n, row, col, box, peers } = geo;
+    const size = values.length;
+    const open = [];
+    for (let i = 0; i < size; i++) {
+      const v = values[i];
+      if (v < 0) open.push(i);
+      else if (peers[i].some(j => j < i && values[j] === v)) return null;
+    }
+    if (!open.length) return null;
+
+    const allBits = (1 << n) - 1;
+    const options = new Array(size).fill(0);
+    for (const i of open) {
+      let used = 0;
+      for (const j of peers[i]) {
+        if (values[j] >= 0) used |= 1 << values[j];
+      }
+      const elim = eliminated ? (eliminated[i] || 0) : 0;
+      options[i] = (allBits & ~used) & ~elim;
+      if (!options[i]) return null;
+    }
+
+    const units = buildUnits(geo);
+
+    // ── Tier 0: Naked Singles & Hidden Singles ──
+    const deductions = new Map();
+    const addSingle = (i, value, score, type, reason) => {
+      const current = deductions.get(i);
+      if (current && current.value !== value) return false;
+      if (!current || score > current.score || (score === current.score && type < current.type)) {
+        deductions.set(i, { i, value, score, type, reason, selected: i === selected });
+      }
+      return true;
+    };
+
+    for (const i of open) {
+      if ((options[i] & (options[i] - 1)) === 0) {
+        const value = Math.log2(options[i]);
+        const cellUnits = [units.rows[row[i]], units.cols[col[i]], units.boxes[box[i]]];
+        const bestUnit = cellUnits
+          .map(u => ({ score: u.cells.filter(j => values[j] >= 0).length, type: u.type }))
+          .sort((a, b) => b.score - a.score || a.type - b.type)[0];
+        if (!addSingle(i, value, bestUnit.score, bestUnit.type, { kind: 'nakedSingle' })) return null;
+      }
+    }
+
+    for (const unit of units.all) {
+      const filled = unit.cells.filter(i => values[i] >= 0).length;
+      for (let v = 0; v < n; v++) {
+        if (unit.cells.some(i => values[i] === v)) continue;
+        const bit = 1 << v;
+        const locs = unit.cells.filter(i => values[i] < 0 && (options[i] & bit));
+        if (!locs.length) return null;
+        if (locs.length === 1) {
+          if (!addSingle(locs[0], v, filled, unit.type, {
+            kind: 'hiddenSingle', unitType: unit.type, unitIndex: unit.index, cells: unit.cells,
+          })) return null;
+        }
+      }
+    }
+
+    if (deductions.size) {
+      const inferred = [...deductions.values()];
+      const filtered = skipSelected ? inferred.filter(h => h.i !== selected) : inferred;
+      const source = filtered.length ? filtered : inferred;
+      source.sort((a, b) =>
+        b.score - a.score ||
+        Number(b.selected) - Number(a.selected) ||
+        a.type - b.type ||
+        a.i - b.i
+      );
+      const best = source[0];
+      const isNaked = best.reason.kind === 'nakedSingle';
+      const placement = {
+        kind: best.reason.kind,
+        index: best.i,
+        value: best.value,
+        unitType: isNaked ? null : best.reason.unitType,
+        unitIndex: isNaked ? null : best.reason.unitIndex,
+      };
+      return {
+        kind: best.reason.kind,
+        index: best.i,
+        value: best.value,
+        values: [best.value],
+        unitType: placement.unitType,
+        unitIndex: placement.unitIndex,
+        cells: isNaked ? [best.i] : best.reason.cells,
+        focusCells: [],
+        focusMask: 0,
+        blockers: isNaked ? peers[best.i].filter(j => values[j] >= 0) : [],
+        eliminations: [],
+        placement,
+        options,
+      };
+    }
+
+    // ── Tiers 1–6: Beyond Singles ──
+    const candidates = [];
+    const recordElim = (tier, data) => {
+      const { valid, placement } = inspectElimination(options, data.eliminations, values, geo, units);
+      if (!valid) return;
+      const elimCount = data.eliminations.reduce((sum, e) => sum + bitCount(e.mask), 0);
+      const displayCells = new Set([...data.focusCells, ...data.eliminations.map(e => e.index)]);
+      if (placement) displayCells.add(placement.index);
+      candidates.push({
+        ...data,
+        tier,
+        elimCount,
+        index: placement ? placement.index : data.eliminations[0].index,
+        value: placement ? placement.value : -1,
+        cells: [...displayCells],
+        blockers: [],
+        placement,
+        options,
+      });
+    };
+
+    // Tier 1: Pointing Pair / Triple (box -> row or col)
+    for (const boxUnit of units.boxes) {
+      for (let v = 0; v < n; v++) {
+        const bit = 1 << v;
+        const locs = boxUnit.cells.filter(i => values[i] < 0 && (options[i] & bit));
+        if (locs.length < 2) continue;
+        if (locs.every(i => row[i] === row[locs[0]])) {
+          const r = row[locs[0]];
+          const elims = units.rows[r].cells
+            .filter(i => box[i] !== boxUnit.index && values[i] < 0 && (options[i] & bit))
+            .map(i => ({ index: i, mask: bit }));
+          if (elims.length) {
+            recordElim(1, {
+              kind: 'pointing',
+              values: [v],
+              sourceUnitType: 2,
+              sourceUnitIndex: boxUnit.index,
+              targetUnitType: 0,
+              targetUnitIndex: r,
+              focusCells: locs,
+              focusMask: bit,
+              eliminations: elims,
+            });
+          }
+        }
+        if (locs.every(i => col[i] === col[locs[0]])) {
+          const c = col[locs[0]];
+          const elims = units.cols[c].cells
+            .filter(i => box[i] !== boxUnit.index && values[i] < 0 && (options[i] & bit))
+            .map(i => ({ index: i, mask: bit }));
+          if (elims.length) {
+            recordElim(1, {
+              kind: 'pointing',
+              values: [v],
+              sourceUnitType: 2,
+              sourceUnitIndex: boxUnit.index,
+              targetUnitType: 1,
+              targetUnitIndex: c,
+              focusCells: locs,
+              focusMask: bit,
+              eliminations: elims,
+            });
+          }
+        }
+      }
+    }
+
+    // Tier 2: Box-Line Reduction / Claiming (row or col -> box)
+    for (const lineUnit of [...units.rows, ...units.cols]) {
+      for (let v = 0; v < n; v++) {
+        const bit = 1 << v;
+        const locs = lineUnit.cells.filter(i => values[i] < 0 && (options[i] & bit));
+        if (locs.length < 2) continue;
+        const b = box[locs[0]];
+        if (!locs.every(i => box[i] === b)) continue;
+        const elims = units.boxes[b].cells
+          .filter(i => (lineUnit.type === 0 ? row[i] !== lineUnit.index : col[i] !== lineUnit.index)
+            && values[i] < 0 && (options[i] & bit))
+          .map(i => ({ index: i, mask: bit }));
+        if (elims.length) {
+          recordElim(2, {
+            kind: 'claiming',
+            values: [v],
+            sourceUnitType: lineUnit.type,
+            sourceUnitIndex: lineUnit.index,
+            targetUnitType: 2,
+            targetUnitIndex: b,
+            focusCells: locs,
+            focusMask: bit,
+            eliminations: elims,
+          });
+        }
+      }
+    }
+
+    // Tier 3: Naked Pair
+    for (const unit of units.all) {
+      const pairs = unit.cells.filter(i => values[i] < 0 && bitCount(options[i]) === 2);
+      for (let a = 0; a < pairs.length; a++) {
+        for (let b = a + 1; b < pairs.length; b++) {
+          const i1 = pairs[a], i2 = pairs[b];
+          if (options[i1] !== options[i2]) continue;
+          const mask = options[i1];
+          const elims = [];
+          for (const j of unit.cells) {
+            if (j === i1 || j === i2 || values[j] >= 0) continue;
+            const hit = options[j] & mask;
+            if (hit) elims.push({ index: j, mask: hit });
+          }
+          if (elims.length) {
+            recordElim(3, {
+              kind: 'nakedPair',
+              values: bitsToValues(mask, n),
+              unitType: unit.type,
+              unitIndex: unit.index,
+              focusCells: [i1, i2],
+              focusMask: mask,
+              eliminations: elims,
+            });
+          }
+        }
+      }
+    }
+
+    // Tier 4: Hidden Pair
+    for (const unit of units.all) {
+      const byDigit = [];
+      for (let v = 0; v < n; v++) {
+        if (unit.cells.some(i => values[i] === v)) continue;
+        const locs = unit.cells.filter(i => values[i] < 0 && (options[i] & (1 << v)));
+        if (locs.length === 2) byDigit.push({ v, locs });
+      }
+      for (let a = 0; a < byDigit.length; a++) {
+        for (let b = a + 1; b < byDigit.length; b++) {
+          const d1 = byDigit[a], d2 = byDigit[b];
+          if (d1.locs[0] !== d2.locs[0] || d1.locs[1] !== d2.locs[1]) continue;
+          const [i1, i2] = d1.locs;
+          const pairMask = (1 << d1.v) | (1 << d2.v);
+          const elims = [];
+          for (const i of [i1, i2]) {
+            const extra = options[i] & ~pairMask;
+            if (extra) elims.push({ index: i, mask: extra });
+          }
+          if (elims.length) {
+            recordElim(4, {
+              kind: 'hiddenPair',
+              values: [d1.v, d2.v],
+              unitType: unit.type,
+              unitIndex: unit.index,
+              focusCells: [i1, i2],
+              focusMask: pairMask,
+              eliminations: elims,
+            });
+          }
+        }
+      }
+    }
+
+    // Tier 5: Naked Triple
+    for (const unit of units.all) {
+      const elig = unit.cells.filter(i => {
+        const c = values[i] < 0 ? bitCount(options[i]) : 0;
+        return c >= 2 && c <= 3;
+      });
+      for (let a = 0; a < elig.length; a++) {
+        for (let b = a + 1; b < elig.length; b++) {
+          const m2 = options[elig[a]] | options[elig[b]];
+          if (bitCount(m2) > 3) continue;
+          for (let c = b + 1; c < elig.length; c++) {
+            const i1 = elig[a], i2 = elig[b], i3 = elig[c];
+            const mask = m2 | options[i3];
+            if (bitCount(mask) !== 3) continue;
+            const elims = [];
+            for (const j of unit.cells) {
+              if (j === i1 || j === i2 || j === i3 || values[j] >= 0) continue;
+              const hit = options[j] & mask;
+              if (hit) elims.push({ index: j, mask: hit });
+            }
+            if (elims.length) {
+              recordElim(5, {
+                kind: 'nakedTriple',
+                values: bitsToValues(mask, n),
+                unitType: unit.type,
+                unitIndex: unit.index,
+                focusCells: [i1, i2, i3],
+                focusMask: mask,
+                eliminations: elims,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Tier 6: X-Wing (rows -> cols and cols -> rows)
+    for (let v = 0; v < n; v++) {
+      const bit = 1 << v;
+      const rowPairs = [];
+      for (const ru of units.rows) {
+        const locs = ru.cells.filter(i => values[i] < 0 && (options[i] & bit));
+        if (locs.length === 2) rowPairs.push({ r: ru.index, c1: col[locs[0]], c2: col[locs[1]], locs });
+      }
+      for (let a = 0; a < rowPairs.length; a++) {
+        for (let b = a + 1; b < rowPairs.length; b++) {
+          const p1 = rowPairs[a], p2 = rowPairs[b];
+          if (p1.c1 !== p2.c1 || p1.c2 !== p2.c2) continue;
+          const elims = [...units.cols[p1.c1].cells, ...units.cols[p1.c2].cells]
+            .filter(i => row[i] !== p1.r && row[i] !== p2.r && values[i] < 0 && (options[i] & bit))
+            .map(i => ({ index: i, mask: bit }));
+          if (elims.length) {
+            recordElim(6, {
+              kind: 'xWing',
+              values: [v],
+              baseUnitType: 0,
+              baseUnits: [p1.r, p2.r],
+              coverUnitType: 1,
+              coverUnits: [p1.c1, p1.c2],
+              focusCells: [...p1.locs, ...p2.locs],
+              focusMask: bit,
+              eliminations: elims,
+            });
+          }
+        }
+      }
+      const colPairs = [];
+      for (const cu of units.cols) {
+        const locs = cu.cells.filter(i => values[i] < 0 && (options[i] & bit));
+        if (locs.length === 2) colPairs.push({ c: cu.index, r1: row[locs[0]], r2: row[locs[1]], locs });
+      }
+      for (let a = 0; a < colPairs.length; a++) {
+        for (let b = a + 1; b < colPairs.length; b++) {
+          const p1 = colPairs[a], p2 = colPairs[b];
+          if (p1.r1 !== p2.r1 || p1.r2 !== p2.r2) continue;
+          const elims = [...units.rows[p1.r1].cells, ...units.rows[p1.r2].cells]
+            .filter(i => col[i] !== p1.c && col[i] !== p2.c && values[i] < 0 && (options[i] & bit))
+            .map(i => ({ index: i, mask: bit }));
+          if (elims.length) {
+            recordElim(6, {
+              kind: 'xWing',
+              values: [v],
+              baseUnitType: 1,
+              baseUnits: [p1.c, p2.c],
+              coverUnitType: 0,
+              coverUnits: [p1.r1, p1.r2],
+              focusCells: [...p1.locs, ...p2.locs],
+              focusMask: bit,
+              eliminations: elims,
+            });
+          }
+        }
+      }
+    }
+
+    if (!candidates.length) return null;
+
+    // Prefer eliminations that directly unlock a placement (starting with simpler tiers),
+    // then fall back to the simplest elimination technique with the most eliminations.
+    const priorityGroup = (h) => (h.placement ? (h.tier <= 4 ? 0 : 1) : 2);
+    candidates.sort((a, b) =>
+      priorityGroup(a) - priorityGroup(b) ||
+      a.tier - b.tier ||
+      b.elimCount - a.elimCount ||
+      a.index - b.index
+    );
+    const chosen = candidates[0];
+    delete chosen.tier;
+    delete chosen.elimCount;
+    return chosen;
+  }
+
   return {
     DIFFICULTIES, DEFAULT_DIFFICULTY, SOLVER_BUDGET, MIN_SHARED_CLUES,
     range, shuffled, bitCount, geometry, solvedGrid, countSolutions, makePuzzle,
-    formatTime, puzzleCode, parseShared, classifyDifficulty, buildSharedGame,
+    formatTime, puzzleCode, parseShared, classifyDifficulty, buildSharedGame, findHint,
   };
 });

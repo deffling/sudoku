@@ -13,7 +13,7 @@
 (() => {
   // Pure puzzle logic (generator, solver, share codes) is in logic.js and the
   // quick response code generator in vendor/qrcode.min.js, which defines `qrcode`.
-  const { DIFFICULTIES, DEFAULT_DIFFICULTY, range, geometry, makePuzzle, formatTime, parseShared } = SudokuLogic;
+  const { DIFFICULTIES, DEFAULT_DIFFICULTY, range, geometry, makePuzzle, formatTime, parseShared, findHint } = SudokuLogic;
   const LEVEL = { id: 'game', boxRows: 3, boxCols: 3, clues: 38 };
   const SYMBOLS = '123456789';
   const MIN_CELL_PX = 26;          // smaller is hard to read and to tap on a phone
@@ -52,6 +52,19 @@
       hintRow: 'Only place for {value} in row {unit} is column {col}.',
       hintColumn: 'Only place for {value} in column {unit} is row {row}.',
       hintBox: 'Only place for {value} in box {unit} is row {row}, column {col}.',
+      hintUnitRow: 'row {n}',
+      hintUnitCol: 'column {n}',
+      hintUnitBox: 'box {n}',
+      hintListSep: ', ',
+      hintListAnd: ' and ',
+      hintPointing: 'In {source}, {value} must be in {target}, removing {value} elsewhere in {target}.',
+      hintClaiming: 'In {source}, {value} only fits in {target}, removing {value} elsewhere in {target}.',
+      hintNakedPair: 'Naked pair {digits} in {unit} removes them from other cells in {unit}.',
+      hintHiddenPair: 'Hidden pair {digits} in {unit} removes other candidates from those two cells.',
+      hintNakedTriple: 'Naked triple {digits} in {unit} removes them from other cells in {unit}.',
+      hintXWingRow: 'X-Wing on {value} in rows {b1} and {b2} removes {value} from columns {c1} and {c2}.',
+      hintXWingCol: 'X-Wing on {value} in columns {b1} and {b2} removes {value} from rows {c1} and {c2}.',
+      hintThenPlace: '{step} Then place {value} in row {row}, column {col}.',
       noHint: 'No direct deduction is available yet.',
       makingPuzzle: 'Making a puzzle…',
       companionIdle: 'Let’s take it one square at a time. Tap Guide if you need a hint.',
@@ -127,6 +140,19 @@
       hintRow: '第 {unit} 行中，{value} 只能填在第 {col} 列。',
       hintColumn: '第 {unit} 列中，{value} 只能填在第 {row} 行。',
       hintBox: '第 {unit} 宫中，{value} 只能填在第 {row} 行第 {col} 列。',
+      hintUnitRow: '第 {n} 行',
+      hintUnitCol: '第 {n} 列',
+      hintUnitBox: '第 {n} 宫',
+      hintListSep: '、',
+      hintListAnd: ' 和 ',
+      hintPointing: '{source}中的 {value} 只能在{target}，可排除{target}其余格子的 {value}。',
+      hintClaiming: '{source}中的 {value} 只能在{target}，可排除{target}其余格子的 {value}。',
+      hintNakedPair: '{unit}中 {digits} 组成显性数对，可从该区域其余格子排除。',
+      hintHiddenPair: '{unit}中 {digits} 组成隐性数对，可排除这两格的其余候选数。',
+      hintNakedTriple: '{unit}中 {digits} 组成显性三数组，可从该区域其余格子排除。',
+      hintXWingRow: '第 {b1}、{b2} 行的 {value} 构成 X-Wing，可排除第 {c1}、{c2} 列其余格子的 {value}。',
+      hintXWingCol: '第 {b1}、{b2} 列的 {value} 构成 X-Wing，可排除第 {c1}、{c2} 行其余格子的 {value}。',
+      hintThenPlace: '{step}接着在第 {row} 行第 {col} 列填 {value}。',
       noHint: '目前还没有可以直接推导的数字。',
       makingPuzzle: '正在生成题目…',
       companionIdle: '慢慢来，一格一格填。需要提示时，点“提示”就好。',
@@ -219,6 +245,7 @@
   let suppressEraseClickTimer = 0;
   let guideMode = false;
   let guideHintTimer = 0;
+  let guideElims = null;
   let hintVisual = null;
   let statusMessage = null;
   let statusMood = 'idle';
@@ -230,10 +257,70 @@
     return String(value).replace(/\{(\w+)\}/g, (_, name) => params[name] ?? `{${name}}`);
   }
 
+  function formatHintUnit(type, index) {
+    const key = ['hintUnitRow', 'hintUnitCol', 'hintUnitBox'][type];
+    return t(key, { n: index + 1 });
+  }
+
+  function formatHintDigits(values) {
+    const labels = values.map(v => SYMBOLS[v]);
+    if (labels.length < 2) return labels[0] || '';
+    return `${labels.slice(0, -1).join(t('hintListSep'))}${t('hintListAnd')}${labels[labels.length - 1]}`;
+  }
+
+  function renderHintReason(hint) {
+    if (hint.kind === 'nakedSingle') {
+      return t('hintCell', {
+        value: SYMBOLS[hint.value],
+        row: geo.row[hint.index] + 1,
+        col: geo.col[hint.index] + 1,
+      });
+    }
+    if (hint.kind === 'hiddenSingle') {
+      const key = ['hintRow', 'hintColumn', 'hintBox'][hint.unitType];
+      return t(key, {
+        value: SYMBOLS[hint.value],
+        row: geo.row[hint.index] + 1,
+        col: geo.col[hint.index] + 1,
+        unit: hint.unitIndex + 1,
+      });
+    }
+    let step = '';
+    if (hint.kind === 'pointing' || hint.kind === 'claiming') {
+      step = t(hint.kind === 'pointing' ? 'hintPointing' : 'hintClaiming', {
+        value: SYMBOLS[hint.values[0]],
+        source: formatHintUnit(hint.sourceUnitType, hint.sourceUnitIndex),
+        target: formatHintUnit(hint.targetUnitType, hint.targetUnitIndex),
+      });
+    } else if (hint.kind === 'nakedPair' || hint.kind === 'hiddenPair' || hint.kind === 'nakedTriple') {
+      const key = { nakedPair: 'hintNakedPair', hiddenPair: 'hintHiddenPair', nakedTriple: 'hintNakedTriple' }[hint.kind];
+      step = t(key, {
+        digits: formatHintDigits(hint.values),
+        unit: formatHintUnit(hint.unitType, hint.unitIndex),
+      });
+    } else if (hint.kind === 'xWing') {
+      step = t(hint.baseUnitType === 0 ? 'hintXWingRow' : 'hintXWingCol', {
+        value: SYMBOLS[hint.values[0]],
+        b1: hint.baseUnits[0] + 1,
+        b2: hint.baseUnits[1] + 1,
+        c1: hint.coverUnits[0] + 1,
+        c2: hint.coverUnits[1] + 1,
+      });
+    }
+    if (hint.placement) {
+      return t('hintThenPlace', {
+        step,
+        value: SYMBOLS[hint.placement.value],
+        row: geo.row[hint.placement.index] + 1,
+        col: geo.col[hint.placement.index] + 1,
+      });
+    }
+    return step;
+  }
+
   function renderMessage(message) {
     if (message.key === 'hint') {
-      const reason = message.reason;
-      return t('hint', { reason: t(reason.key, reason.params) });
+      return t('hint', { reason: renderHintReason(message.hint) });
     }
     if (message.key === 'companionUnitPraise') {
       const names = message.units.map(unit => t(unit.key, unit.params));
@@ -661,6 +748,7 @@
   function resetGuideState() {
     clearGuideHintTimer();
     guideMode = false;
+    guideElims = null;
     setGuideKeyHighlight(undefined);
     if (guideBtn) {
       guideBtn.setAttribute('aria-pressed', 'false');
@@ -707,6 +795,7 @@
     const touched = placing ? [i, ...geo.peers[i].filter(j => game.notes[j] & bit)] : [i];
     if (!placing) animate(cells[i], 'sdk-pop');
     history.push(snapshot(touched));
+    guideElims = null;
     countedMistakes.delete(i);
     if (placing && geo.peers[i].some(j => game.values[j] === symbol)) {
       countedMistakes.set(i, symbol);
@@ -734,6 +823,7 @@
     }
     if (!touched.length) return;
     history.push(touched);
+    guideElims = null;
     selected = touched[0].i;
     afterMove();
     play('erase');
@@ -746,6 +836,7 @@
       if (!indices.length) return;
       indices.forEach(i => animate(cells[i], 'sdk-pop'));
       history.push(snapshot(indices));
+      guideElims = null;
       indices.forEach(i => {
         game.values[i] = -1;
         game.notes[i] = 0;
@@ -760,6 +851,7 @@
     if (game.values[selected] < 0 && !game.notes[selected]) return;
     animate(cells[selected], 'sdk-pop');
     history.push(snapshot([selected]));
+    guideElims = null;
     game.values[selected] = -1;
     game.notes[selected] = 0;
     countedMistakes.delete(selected);
@@ -1045,6 +1137,7 @@
   function undo() {
     const move = history.pop();
     if (!move || isSolved()) return;
+    guideElims = null;
     move.forEach(({ i, value, notes }) => {
       game.values[i] = value;
       game.notes[i] = notes;
@@ -1295,10 +1388,13 @@
       // Rebuild the content only when it changes: a new element would restart
       // a pop or shake that is still playing.
       const hintMask = hintCell ? hintVisual.options[i] : 0;
-      const key = `${v}|${game.notes[i]}|${hintMask}|${hintVisual?.index === i ? hintVisual.value : -1}`;
+      const hintTarget = hintVisual?.index === i ? hintVisual.value : -1;
+      const hintFocus = hintCell && hintVisual.focusSet.has(i) ? hintVisual.focusMask : 0;
+      const hintElim = hintCell ? (hintVisual.elimMap.get(i) || 0) : 0;
+      const key = `${v}|${game.notes[i]}|${hintMask}|${hintTarget}|${hintFocus}|${hintElim}`;
       if (el.dataset.key !== key) {
         el.dataset.key = key;
-        el.replaceChildren(...cellContent(v, game.notes[i], n, hintMask, hintVisual?.index === i ? hintVisual.value : -1));
+        el.replaceChildren(...cellContent(v, game.notes[i], n, hintMask, hintTarget, hintFocus, hintElim));
       }
       const content = v >= 0 ? SYMBOLS[v] : t('cellEmpty');
       el.setAttribute('aria-label', t('cellAria', {
@@ -1317,7 +1413,7 @@
   }
 
   // A cell's number, or its notes laid out like a small box, or nothing.
-  function cellContent(v, notes, n, hintMask = 0, hintValue = -1) {
+  function cellContent(v, notes, n, hintMask = 0, hintValue = -1, hintFocus = 0, hintElim = 0) {
     if (v >= 0) {
       const value = document.createElement('span');
       value.className = 'sdk-val';
@@ -1340,9 +1436,12 @@
       candidates.className = 'sdk-hint-candidates';
       for (let k = 0; k < n; k++) {
         const s = document.createElement('span');
-        if (hintMask & (1 << k)) {
+        const bit = 1 << k;
+        if (hintMask & bit) {
           s.textContent = SYMBOLS[k];
           if (k === hintValue) s.className = 'sdk-hint-candidate-target';
+          else if (hintElim & bit) s.className = 'sdk-hint-candidate-elim';
+          else if (hintFocus & bit) s.className = 'sdk-hint-candidate-focus';
         }
         candidates.appendChild(s);
       }
@@ -1386,6 +1485,7 @@
     guideMode = on;
     if (!on) {
       clearGuideHintTimer();
+      guideElims = null;
       setGuideKeyHighlight(undefined);
       hintVisual = null;
       if (game) renderBoard();
@@ -1414,129 +1514,38 @@
   function findNextHint(skipSelected = false) {
     if (!game || isSolved() || wrong.size) return null;
 
-    const open = range(game.values.length).filter(i => game.values[i] < 0 && game.puzzle[i] < 0);
-    if (!open.length) {
+    const hint = findHint(game.values, geo, { selected, skipSelected, eliminated: guideElims });
+    if (!hint) {
+      hintVisual = null;
+      setGuideKeyHighlight(undefined);
       setStatus(t('noHint'), false, 'idle', { key: 'noHint' });
       return null;
     }
 
-    for (let i = 0; i < game.values.length; i++) {
-      const value = game.values[i];
-      if (value >= 0 && geo.peers[i].some(j => j < i && game.values[j] === value)) {
-        setStatus(t('noHint'), false, 'idle', { key: 'noHint' });
-        return null;
-      }
+    if (hint.eliminations.length) {
+      guideElims ??= new Array(game.values.length).fill(0);
+      hint.eliminations.forEach(({ index, mask }) => { guideElims[index] |= mask; });
     }
 
-    const n = geo.n;
-    const all = (1 << n) - 1;
-    const options = new Array(game.values.length).fill(0);
-    for (const i of open) {
-      let used = 0;
-      for (const j of geo.peers[i]) {
-        if (game.values[j] >= 0) used |= 1 << game.values[j];
-      }
-      options[i] = all & ~used;
-      if (!options[i]) {
-        setStatus(t('noHint'), false, 'idle', { key: 'noHint' });
-        return null;
-      }
-    }
-
-    const units = [];
-    for (let r = 0; r < n; r++) {
-      units.push({ cells: range(n * n).filter(i => geo.row[i] === r), type: 0, index: r });
-    }
-    for (let c = 0; c < n; c++) {
-      units.push({ cells: range(n * n).filter(i => geo.col[i] === c), type: 1, index: c });
-    }
-    for (let b = 0; b < n; b++) {
-      units.push({ cells: range(n * n).filter(i => geo.box[i] === b), type: 2, index: b });
-    }
-
-    const deductions = new Map();
-    const addDeduction = (i, value, score, type, reason) => {
-      const current = deductions.get(i);
-      if (current && current.value !== value) return false;
-      if (!current || score > current.score || (score === current.score && type < current.type)) {
-        deductions.set(i, { i, value, score, type, reason, selected: i === selected });
-      }
-      return true;
-    };
-
-    for (const i of open) {
-      if ((options[i] & (options[i] - 1)) === 0) {
-        const value = Math.log2(options[i]);
-        const bestUnit = units
-          .filter(unit => unit.cells.includes(i))
-          .map(unit => ({
-            score: unit.cells.length - unit.cells.filter(j => game.values[j] < 0).length,
-            type: unit.type,
-          }))
-          .sort((a, b) => b.score - a.score || a.type - b.type)[0];
-        if (!addDeduction(i, value, bestUnit.score, bestUnit.type, { kind: 'cell' })) {
-          setStatus(t('noHint'), false, 'idle', { key: 'noHint' });
-          return null;
-        }
-      }
-    }
-
-    for (const unit of units) {
-      const filled = unit.cells.filter(i => game.values[i] >= 0).length;
-      for (let value = 0; value < n; value++) {
-        if (unit.cells.some(i => game.values[i] === value)) continue;
-        const locations = unit.cells.filter(i => game.values[i] < 0 && (options[i] & (1 << value)));
-        if (!locations.length) {
-          setStatus(t('noHint'), false, 'idle', { key: 'noHint' });
-          return null;
-        }
-        if (locations.length === 1 &&
-            !addDeduction(locations[0], value, filled, unit.type, { kind: unit.type, index: unit.index, cells: unit.cells })) {
-          setStatus(t('noHint'), false, 'idle', { key: 'noHint' });
-          return null;
-        }
-      }
-    }
-
-    const inferred = [...deductions.values()];
-    const candidates = skipSelected ? inferred.filter(hint => hint.i !== selected) : inferred;
-    const source = candidates.length ? candidates : inferred;
-    if (!source.length) {
-      setStatus(t('noHint'), false, 'idle', { key: 'noHint' });
-      return null;
-    }
-    source.sort((a, b) =>
-      b.score - a.score ||
-      Number(b.selected) - Number(a.selected) ||
-      a.type - b.type ||
-      a.i - b.i
-    );
-
-    const preferred = source[0].i;
-    const value = SYMBOLS[source[0].value];
-    const row = geo.row[preferred] + 1;
-    const col = geo.col[preferred] + 1;
-    const reason = source[0].reason;
+    const hasPlacement = Boolean(hint.placement);
+    const focusIdx = hasPlacement ? hint.placement.index : hint.index;
+    const value = hasPlacement ? SYMBOLS[hint.placement.value] : undefined;
     hintVisual = {
-      index: preferred,
-      value: source[0].value,
-      cells: reason.kind === 'cell' ? [preferred] : reason.cells,
-      blockers: reason.kind === 'cell'
-        ? geo.peers[preferred].filter(i => game.values[i] >= 0)
-        : [],
-      options,
+      index: hasPlacement ? hint.placement.index : -1,
+      value: hasPlacement ? hint.placement.value : -1,
+      cells: hint.cells,
+      blockers: hint.blockers.length ? hint.blockers : hint.focusCells,
+      focusSet: new Set(hint.focusCells),
+      focusMask: hint.focusMask,
+      elimMap: new Map(hint.eliminations.map(e => [e.index, e.mask])),
+      options: hint.options,
     };
-    const reasonKey = ['hintRow', 'hintColumn', 'hintBox'][reason.kind];
-    const explanation = reason.kind === 'cell'
-      ? t('hintCell', { value, row, col })
-      : t(reasonKey, { value, row, col, unit: reason.index + 1 });
-    const reasonMessage = reason.kind === 'cell'
-      ? { key: 'hintCell', params: { value, row, col } }
-      : { key: reasonKey, params: { value, row, col, unit: reason.index + 1 } };
-    setStatus(t('hint', { reason: explanation }), false, 'helpful', { key: 'hint', reason: reasonMessage });
+
+    const explanation = renderHintReason(hint);
+    setStatus(t('hint', { reason: explanation }), false, 'helpful', { key: 'hint', hint });
     setGuideKeyHighlight(value);
-    animate(cells[preferred], 'sdk-flash', 0);
-    return { index: preferred, value, row, col };
+    animate(cells[focusIdx], 'sdk-flash', 0);
+    return { index: focusIdx, value, row: geo.row[focusIdx] + 1, col: geo.col[focusIdx] + 1 };
   }
 
   function animateCompanionMood(mood) {

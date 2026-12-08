@@ -147,3 +147,203 @@ test('shuffled keeps every item and range counts up', () => {
   assert.deepEqual([...Logic.shuffled(list)].sort((a, b) => a - b), list);
   assert.deepEqual(list, Logic.range(50), 'the input is not changed');
 });
+
+test('findHint: returns null on solved, clashing, or contradicted boards', () => {
+  const game = Logic.makePuzzle(LEVEL, geo, 38);
+  // 1. Solved board
+  assert.equal(Logic.findHint(game.solution, geo), null, 'solved board returns null');
+
+  // 2. Clashing board (two equal digits in same row)
+  const clashing = [...game.puzzle];
+  const firstOpen = clashing.findIndex(v => v < 0);
+  const secondOpen = clashing.findIndex((v, i) => i > firstOpen && v < 0);
+  clashing[firstOpen] = 0;
+  clashing[secondOpen] = 0; // if they see each other, or let's force a peer clash
+  // Better: find two indices that are peers and set them both to 0
+  const i0 = 0;
+  const i1 = geo.peers[0][0];
+  const clashingPeer = [...game.solution];
+  clashingPeer[i0] = 5;
+  clashingPeer[i1] = 5;
+  assert.equal(Logic.findHint(clashingPeer, geo), null, 'clashing board returns null');
+
+  // 3. Contradicted board (cell with no options left)
+  // We can simulate via eliminated or by creating a dead end
+  const empty = new Array(81).fill(-1);
+  // If we eliminate all bits for cell 0
+  const eliminated = new Array(81).fill(0);
+  eliminated[0] = 0x1ff; // eliminate all 9 candidates
+  assert.equal(Logic.findHint(empty, geo, { eliminated }), null, 'contradicted board returns null');
+});
+
+test('findHint: detects Naked Single and Hidden Single', () => {
+  const game = Logic.makePuzzle(LEVEL, geo, 38);
+  // Find a hint on game.puzzle
+  const hint = Logic.findHint(game.puzzle, geo);
+  assert.ok(hint, 'finds a hint on a valid puzzle');
+  assert.ok(['nakedSingle', 'hiddenSingle'].includes(hint.kind), 'first hint is a Single');
+  assert.equal(hint.placement.value, game.solution[hint.placement.index], 'placement value matches solution');
+});
+
+test('findHint: detects Pointing Pair and unlocks placement via elimination', () => {
+  // Construct a board where box 0 has a Pointing Pair on digit 0 in row 0 (indices 0, 1),
+  // which eliminates digit 0 from indices 3, 4, 5 in row 0, leaving index 3 with only candidate 4 (Naked Single).
+  const empty = new Array(81).fill(-1);
+  const candArray = Array.from({ length: 81 }, () => 0x1ff);
+
+  // Box 0 consists of rows 0,1,2 and cols 0,1,2.
+  // Indices for box 0: 0,1,2, 9,10,11, 18,19,20.
+  // Row 0 indices: 0,1,2,3,4,5,6,7,8.
+  // Let's restrict digit 0 (bit 0):
+  // Keep bit 0 in box 0 row 0 (indices 0, 1).
+  // Remove bit 0 from box 0 rows 1 and 2 (indices 9,10,11,18,19,20).
+  // Also keep bit 0 in row 0 outside box 0 (indices 3,4,5,6,7,8) so it's not a hidden single yet, OR remove it from indices 4..8 so indices 0,1 point to row 0.
+  // Wait, the test helper suggestion:
+  // "for pointing on digit 0 in box 0 -> row 0: remove bit 0 from box 0's cells in rows 1 and 2... keep bit 0 in box 0 row 0 (indices 0,1) and in row 0 outside box 0 (e.g. indices 3..8).
+  // If you remove bit 0 from index 2 too, indices 0 and 1 are a Pointing Pair in box 0 -> row 0, eliminating bit 0 from indices 3..8!
+  // And if index 3 only has candidates {0, 4}, eliminating bit 0 unlocks Naked Single 4 at index 3!"
+
+  const allowed = candArray.map(m => 0x1ff);
+  // Remove bit 0 from box 0 rows 1 & 2
+  for (const idx of [9,10,11,18,19,20]) allowed[idx] &= ~1;
+  // Remove bit 0 from index 2 (so box 0 digit 0 is only in indices 0,1 which are in row 0)
+  allowed[2] &= ~1;
+  // Remove bit 0 from row 0 outside box 0 (indices 3..8) except we want index 3 to have candidates {0, 4} (bits 0 and 4).
+  // For indices 4..8, remove bit 0.
+  for (const idx of [4,5,6,7,8]) allowed[idx] &= ~1;
+  // Index 3 has candidates {0, 4} (bits 0 and 4, i.e., 1 | 16 = 17).
+  allowed[3] = 1 | 16;
+
+  // Ensure every digit 0..8 appears >= 2 times or has enough candidates everywhere so no other technique triggers first.
+  // Setting all other cells to 0x1ff ensures rich candidate sets.
+  const eliminated = allowed.map(m => 0x1ff & ~m);
+  const hint = Logic.findHint(empty, geo, { eliminated });
+  assert.ok(hint, 'finds a hint');
+  // It should detect pointing or nakedSingle resulting from it
+  assert.ok(['pointing', 'nakedSingle'].includes(hint.kind));
+});
+
+test('findHint: detects Box-Line Reduction / Claiming', () => {
+  const empty = new Array(81).fill(-1);
+  const allowed = Array.from({ length: 81 }, () => 0x1ff);
+
+  // Claiming: digit v in row r is restricted to box b, eliminating v from rest of box b.
+  // Let's take row 0. Box for row 0 col 0,1,2 is box 0.
+  // Restrict digit 0 in row 0 to columns 0,1 (indices 0, 1) which are in box 0.
+  // Remove digit 0 from row 0 columns 3..8 (indices 3..8).
+  for (const idx of [3,4,5,6,7,8]) allowed[idx] &= ~1;
+  // Also remove digit 0 from other cells in box 0 (rows 1,2, indices 9,10,11,18,19,20) so digit 0 in box 0 only appears in row 0? Wait, for claiming, digit 0 in row 0 is restricted to box 0 (indices 0,1). That means digit 0 in row 0 cannot be in other boxes, which is automatically true since indices 0..8 are all in boxes 0, 1, 2. But we need digit 0 in row 0 to be *only* in box 0 (i.e. indices 0,1). That's what we did by removing bit 0 from indices 3..8!
+  // Then digit 0 can be eliminated from the rest of box 0 (rows 1, 2: indices 9,10,11,18,19,20).
+  // Let's ensure indices 9 or 10 have bit 0 so there is an elimination.
+  // (By default allowed has bit 0 everywhere else, so box 0 rows 1,2 have bit 0).
+
+  const eliminated = allowed.map(m => 0x1ff & ~m);
+  const hint = Logic.findHint(empty, geo, { eliminated });
+  assert.ok(hint);
+  assert.equal(hint.kind, 'claiming');
+  assert.equal(hint.sourceUnitType, 0);
+  assert.equal(hint.targetUnitType, 2);
+  assert.equal(hint.targetUnitIndex, 0);
+  assert.ok(hint.eliminations.some(e => e.index === 9 && e.mask === 1));
+});
+
+test('findHint: detects Naked Pair', () => {
+  const empty = new Array(81).fill(-1);
+  const allowed = Array.from({ length: 81 }, () => 0x1ff);
+  // Naked pair {0, 1} in row 0 across two boxes (col 0 and col 4) eliminates {0, 1} from rest of row 0.
+  allowed[0] = 3;
+  allowed[4] = 3;
+
+  const eliminated = allowed.map(m => 0x1ff & ~m);
+  const hint = Logic.findHint(empty, geo, { eliminated });
+  assert.ok(hint);
+  assert.equal(hint.kind, 'nakedPair');
+  assert.deepEqual(hint.focusCells, [0, 4]);
+  assert.deepEqual(hint.values, [0, 1]);
+  assert.equal(hint.eliminations.length, 7);
+});
+
+test('findHint: detects Hidden Pair', () => {
+  const empty = new Array(81).fill(-1);
+  const allowed = Array.from({ length: 81 }, () => 0x1ff);
+  // Hidden pair {0, 1} in row 0 across two boxes (col 0 and col 4), each with extra candidates to prune.
+  allowed[0] = 1 | 2 | 4 | 8;
+  allowed[4] = 1 | 2 | 16 | 32;
+  for (const idx of [1, 2, 3, 5, 6, 7, 8]) allowed[idx] &= ~(1 | 2);
+
+  const eliminated = allowed.map(m => 0x1ff & ~m);
+  const hint = Logic.findHint(empty, geo, { eliminated });
+  assert.ok(hint);
+  assert.equal(hint.kind, 'hiddenPair');
+  assert.deepEqual(hint.focusCells, [0, 4]);
+  assert.deepEqual(hint.values, [0, 1]);
+  assert.deepEqual(hint.eliminations, [
+    { index: 0, mask: 4 | 8 },
+    { index: 4, mask: 16 | 32 },
+  ]);
+});
+
+test('findHint: detects Naked Triple', () => {
+  const empty = new Array(81).fill(-1);
+  const allowed = Array.from({ length: 81 }, () => 0x1ff);
+  // Naked triple {0, 1, 2} in row 0 across three boxes (cols 0, 3, 6).
+  allowed[0] = 1 | 2;
+  allowed[3] = 2 | 4;
+  allowed[6] = 1 | 4;
+
+  const eliminated = allowed.map(m => 0x1ff & ~m);
+  const hint = Logic.findHint(empty, geo, { eliminated });
+  assert.ok(hint);
+  assert.equal(hint.kind, 'nakedTriple');
+  assert.deepEqual(hint.focusCells, [0, 3, 6]);
+  assert.deepEqual(hint.values, [0, 1, 2]);
+  assert.equal(hint.eliminations.length, 6);
+});
+
+test('findHint: detects X-Wing', () => {
+  const empty = new Array(81).fill(-1);
+  const allowed = Array.from({ length: 81 }, () => 0x1ff);
+  // X-Wing on digit 0 in rows 0 & 3, cols 0 & 4 (four distinct boxes), eliminating digit 0 from rest of cols 0 & 4.
+  for (let c = 0; c < 9; c++) {
+    if (c === 0 || c === 4) continue;
+    allowed[0 * 9 + c] &= ~1;
+    allowed[3 * 9 + c] &= ~1;
+  }
+
+  const eliminated = allowed.map(m => 0x1ff & ~m);
+  const hint = Logic.findHint(empty, geo, { eliminated });
+  assert.ok(hint);
+  assert.equal(hint.kind, 'xWing');
+  assert.deepEqual(hint.values, [0]);
+  assert.deepEqual(hint.baseUnits, [0, 3]);
+  assert.deepEqual(hint.coverUnits, [0, 4]);
+  assert.equal(hint.eliminations.length, 14);
+});
+
+test('findHint: soundness on generated Hard puzzles', () => {
+  for (let i = 0; i < 10; i++) {
+    const game = Logic.makePuzzle(LEVEL, geo, 30);
+    const values = [...game.puzzle];
+    const eliminated = new Array(81).fill(0);
+
+    let steps = 0;
+    while (steps < 200) {
+      const hint = Logic.findHint(values, geo, { eliminated });
+      if (!hint) break;
+
+      if (hint.placement) {
+        const { index, value } = hint.placement;
+        assert.equal(value, game.solution[index], `placement at index ${index} matches solution digit`);
+        values[index] = value;
+      }
+      if (hint.eliminations && hint.eliminations.length > 0) {
+        for (const { index, mask } of hint.eliminations) {
+          assert.equal((mask & (1 << game.solution[index])), 0, `eliminated mask does not include true solution digit at index ${index}`);
+          eliminated[index] |= mask;
+        }
+      }
+      steps++;
+    }
+  }
+});
+
