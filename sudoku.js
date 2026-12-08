@@ -93,6 +93,13 @@
       beatTie: 'A tie!',
       language: 'Language',
       languageName: 'English',
+      boardAria: 'Sudoku board, {n} by {n}',
+      cellAria: 'Row {row}, column {col}: {content}{given}',
+      cellEmpty: 'empty',
+      cellGiven: ', given',
+      companionAria: 'Kitchen helper',
+      companionAlt: 'Pixel-art portrait of the smiling, silver-haired kitchen helper wearing glasses',
+      padAria: 'Numbers',
     },
     zh: {
       title: '数独',
@@ -161,25 +168,36 @@
       beatTie: '平局！',
       language: '语言',
       languageName: '简体中文',
+      boardAria: '{n} × {n} 数独棋盘',
+      cellAria: '第 {row} 行第 {col} 列：{content}{given}',
+      cellEmpty: '空',
+      cellGiven: '，已知数字',
+      companionAria: '厨房小助手',
+      companionAlt: '戴眼镜、面带微笑的银发厨房小助手像素头像',
+      padAria: '数字键盘',
     },
   };
   // Own prefix, so saved games never mix with other keys stored on the same site.
   const STORE_PREFIX = 'sudoku_';
-  // tools/build-sudoku.mjs builds a one-file sudoku.html with this attribute:
-  // there the game is the whole page, open from the start, with no Close.
+  // tools/build-pages.mjs copies the site to dist/ and stamps the build id;
+  // with data-sudoku-standalone the game is the whole page, open from the start, with no Close.
   const STANDALONE = document.documentElement.hasAttribute('data-sudoku-standalone');
 
-  let dialog, board, pad, statusEl, companionEl, companionSpeech, notesBtn, newBtn, soundBtn, langSelect, buildLabel, guideBtn;
+  let dialog, board, pad, statusEl, companionEl, companionSpeech, notesBtn, undoBtn, newBtn, soundBtn, langSelect, buildLabel, guideBtn;
   let gameActionButtons = [];
   let cells = [];
   const level = LEVEL;
   let geo = null;
   let game = null;          // { puzzle, solution, values, notes }: one entry per cell
   let selected = -1;
+  let lastSelected = -1;
   let hoveredSymbol = -1;
   let notesMode = false;
   let history = [];         // undo: the cells as they were before each move
   let wrong = new Set();    // shown after Check, until the next move
+  let countedMistakes = new Map(); // cell index -> wrong digit already counted in game.mistakes
+  let speechTimer = 0;
+  let audioUnlocked = false;
   let busy = false;
   let confirmDlg = null;
   let confirmAction = null;
@@ -239,7 +257,7 @@
     if (soundLabel) soundLabel.textContent = t('sound');
     if (soundBtn) {
       soundBtn.setAttribute('aria-label', soundOn ? t('soundOn') : t('soundOff'));
-      soundBtn.setAttribute('aria-pressed', String(soundOn));
+      soundBtn.setAttribute('aria-checked', String(soundOn));
     }
     const eraseBtn = dialog.querySelector('[data-act="erase"] > span');
     if (eraseBtn) eraseBtn.textContent = t('erase');
@@ -259,15 +277,26 @@
       statusEl.textContent = text;
       statusEl.classList.toggle('sdk-solved', statusMood === 'celebrating' && statusMessage?.key === 'solved');
       if (companionSpeech) {
+        clearTimeout(speechTimer);
+        speechTimer = 0;
+        companionSpeech.classList.remove('sdk-message-fade');
         companionSpeech.textContent = text || t('companionIdle');
         companionEl.dataset.mood = statusMood;
       }
     }
+    if (companionEl) {
+      companionEl.setAttribute('aria-label', t('companionAria'));
+      const companionImg = companionEl.querySelector('.sdk-companion-character');
+      if (companionImg) companionImg.alt = t('companionAlt');
+    }
+    if (board && geo) board.setAttribute('aria-label', t('boardAria', { n: geo.n }));
+    if (pad) pad.setAttribute('aria-label', t('padAria'));
     const langLabel = dialog.querySelector('.lang-label');
     if (langLabel) langLabel.textContent = t('language');
     const shareBtn = dialog.querySelector('[data-act="share"]');
     if (shareBtn) shareBtn.textContent = t('share');
-    renderMeta();
+    if (game) renderBoard();
+    else renderMeta();
     refreshShare();
   }
 
@@ -629,12 +658,24 @@
     }, 10000);
   }
 
+  function resetGuideState() {
+    clearGuideHintTimer();
+    guideMode = false;
+    setGuideKeyHighlight(undefined);
+    if (guideBtn) {
+      guideBtn.setAttribute('aria-pressed', 'false');
+      guideBtn.classList.remove('is-on');
+      guideBtn.textContent = t('guide');
+    }
+  }
+
   function afterMove() {
     wrong.clear();
     hintVisual = null;
     saveGame();
     renderBoard();
     if (isSolved()) {
+      resetGuideState();
       finishGame();
       storeRemove(level.id);
       setStatus(t('solved'), true, 'celebrating', { key: 'solved' });
@@ -666,7 +707,11 @@
     const touched = placing ? [i, ...geo.peers[i].filter(j => game.notes[j] & bit)] : [i];
     if (!placing) animate(cells[i], 'sdk-pop');
     history.push(snapshot(touched));
-    if (placing && symbol !== game.solution[i]) game.mistakes += 1;
+    countedMistakes.delete(i);
+    if (placing && geo.peers[i].some(j => game.values[j] === symbol)) {
+      countedMistakes.set(i, symbol);
+      game.mistakes += 1;
+    }
     game.values[i] = placing ? symbol : -1;
     game.notes[i] = 0;
     if (placing) touched.slice(1).forEach(j => { game.notes[j] &= ~bit; });
@@ -685,6 +730,7 @@
       animate(cells[i], 'sdk-pop');
       game.values[i] = -1;
       game.notes[i] = 0;
+      countedMistakes.delete(i);
     }
     if (!touched.length) return;
     history.push(touched);
@@ -703,6 +749,7 @@
       indices.forEach(i => {
         game.values[i] = -1;
         game.notes[i] = 0;
+        countedMistakes.delete(i);
       });
       selected = indices[0];
       afterMove();
@@ -715,6 +762,7 @@
     history.push(snapshot([selected]));
     game.values[selected] = -1;
     game.notes[selected] = 0;
+    countedMistakes.delete(selected);
     afterMove();
     play('erase');
   }
@@ -747,17 +795,39 @@
     start:  [[440, 0, 0.08, 'sine', 0.6], [587, 0.06, 0.12, 'sine', 0.6]],
   };
 
-  function playAmbientLoop() {
-    if (!soundOn) return;
+  function ensureAudio() {
     try {
       audio ??= new AudioContext();
-      if (audio.state === 'suspended') audio.resume();
+      if (audio.state === 'suspended') audio.resume().catch(() => {});
+      return audio;
     } catch {
-      return;
+      return null;
     }
+  }
+
+  function unlockAudio(e) {
+    if (audioUnlocked) return;
+    if (e && e.target instanceof Element && e.target.closest('[data-act="sound"]')) return;
+    audioUnlocked = true;
+    document.removeEventListener('pointerdown', unlockAudio, true);
+    document.removeEventListener('keydown', unlockAudio, true);
+    if (!soundOn) return;
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    const begin = () => {
+      if (soundOn && dialog && dialog.open && !document.hidden) startAmbientLoop();
+    };
+    if (ctx.state === 'running') begin();
+    else ctx.resume().then(begin).catch(() => {});
+  }
+
+  function playAmbientLoop() {
+    if (!soundOn || !audioUnlocked || document.hidden || !dialog || !dialog.open) return;
+    const ctx = ensureAudio();
+    if (!ctx || ctx.state !== 'running') return;
     if (!ambientBus) {
-      ambientBus = audio.createGain();
-      ambientBus.connect(audio.destination);
+      ambientBus = ctx.createGain();
+      ambientBus.connect(ctx.destination);
     }
     const phrase = [
       [261.63, 0.00, 4.00, 'sine', 0.12],
@@ -811,11 +881,18 @@
   }
 
   function startAmbientLoop() {
-    if (!soundOn || ambientLoop) return;
-    playAmbientLoop();
-    ambientLoop = setInterval(() => {
-      if (soundOn) playAmbientLoop();
-    }, 25000);
+    if (!soundOn || !audioUnlocked || document.hidden || !dialog || !dialog.open || ambientLoop) return;
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    const schedule = () => {
+      if (!soundOn || !audioUnlocked || document.hidden || !dialog || !dialog.open || ambientLoop) return;
+      playAmbientLoop();
+      ambientLoop = setInterval(() => {
+        if (soundOn && !document.hidden && dialog && dialog.open) playAmbientLoop();
+      }, 25000);
+    };
+    if (ctx.state === 'running') schedule();
+    else ctx.resume().then(schedule).catch(() => {});
   }
 
   function stopAmbientLoop() {
@@ -835,14 +912,22 @@
     ambientNodes = [];
   }
 
-  function setSound(on) {
+  function setSound(on, fromUser = false) {
     soundOn = on;
     storeSet('sound', on ? 'on' : 'off');
-    soundBtn.setAttribute('aria-pressed', String(on));
+    soundBtn.setAttribute('aria-checked', String(on));
     soundBtn.setAttribute('aria-label', on ? t('soundOn') : t('soundOff'));
     soundBtn.classList.toggle('is-on', on);
-    if (on) startAmbientLoop();
-    else stopAmbientLoop();
+    if (fromUser) {
+      audioUnlocked = true;
+      document.removeEventListener('pointerdown', unlockAudio, true);
+      document.removeEventListener('keydown', unlockAudio, true);
+    }
+    if (on) {
+      if (audioUnlocked) startAmbientLoop();
+    } else {
+      stopAmbientLoop();
+    }
   }
 
   // Each tone: [frequency Hz, start s, length s, waveform, relative volume].
@@ -960,7 +1045,11 @@
   function undo() {
     const move = history.pop();
     if (!move || isSolved()) return;
-    move.forEach(({ i, value, notes }) => { game.values[i] = value; game.notes[i] = notes; });
+    move.forEach(({ i, value, notes }) => {
+      game.values[i] = value;
+      game.notes[i] = notes;
+      countedMistakes.delete(i);
+    });
     selected = move[0].i;
     afterMove();
   }
@@ -970,6 +1059,18 @@
     wrong = new Set(game.values
       .map((v, i) => (v >= 0 && game.puzzle[i] < 0 && v !== game.solution[i] ? i : -1))
       .filter(i => i >= 0));
+    let newMistakes = 0;
+    wrong.forEach(i => {
+      const v = game.values[i];
+      if (countedMistakes.get(i) !== v) {
+        countedMistakes.set(i, v);
+        newMistakes += 1;
+      }
+    });
+    if (newMistakes) {
+      game.mistakes += newMistakes;
+      saveGame();
+    }
     renderBoard();
     cells[selected]?.focus();
     if (isSolved()) {
@@ -1043,9 +1144,12 @@
     justBest = false;
     finishedGame = null;
     hintVisual = null;
+    resetGuideState();
+    countedMistakes.clear();
     history = [];
     wrong.clear();
     selected = firstEmpty();
+    lastSelected = -1;
     buildBoard();
     sizeBoard();
     renderBoard();
@@ -1067,7 +1171,7 @@
     const { n, row, col } = geo;
     board.style.setProperty('--n', n);
     board.style.setProperty('--note-cols', level.boxCols);
-    board.setAttribute('aria-label', `Sudoku board, ${n} by ${n}`);
+    board.setAttribute('aria-label', t('boardAria', { n }));
     cells = range(n * n).map(i => {
       const b = document.createElement('button');
       b.type = 'button';
@@ -1196,11 +1300,18 @@
         el.dataset.key = key;
         el.replaceChildren(...cellContent(v, game.notes[i], n, hintMask, hintVisual?.index === i ? hintVisual.value : -1));
       }
-      const content = v >= 0 ? SYMBOLS[v] : 'empty';
-      el.setAttribute('aria-label', `Row ${row[i] + 1}, column ${col[i] + 1}: ${content}${given ? ', given' : ''}`);
+      const content = v >= 0 ? SYMBOLS[v] : t('cellEmpty');
+      el.setAttribute('aria-label', t('cellAria', {
+        row: row[i] + 1,
+        col: col[i] + 1,
+        content,
+        given: given ? t('cellGiven') : '',
+      }));
     });
     gameActionButtons.forEach(button => { button.disabled = solved; });
-    if (selected >= 0) pulseSelectedCell();
+    if (undoBtn) undoBtn.disabled = solved || history.length === 0;
+    if (selected >= 0 && selected !== lastSelected) pulseSelectedCell();
+    lastSelected = selected;
     updatePad();
     renderMeta();
   }
@@ -1454,8 +1565,10 @@
     statusEl.classList.toggle('sdk-solved', solved);
     if (companionSpeech) {
       const next = message ? renderMessage(message) : text || t('companionIdle');
+      clearTimeout(speechTimer);
       companionSpeech.classList.add('sdk-message-fade');
-      setTimeout(() => {
+      speechTimer = setTimeout(() => {
+        speechTimer = 0;
         companionSpeech.textContent = next;
         void companionSpeech.offsetWidth;
         companionSpeech.classList.remove('sdk-message-fade');
@@ -1639,8 +1752,7 @@
     const t = e.target.closest('button');
     if (!t) return;
     if (t.dataset.act === 'close') return dialog.close();
-    if (t.dataset.act === 'sound') return setSound(!soundOn);
-    if (t.dataset.act === 'animations') return setAnimations(!animationsOn);
+    if (t.dataset.act === 'sound') return setSound(!soundOn, true);
     if (t.dataset.act === 'erase') {
       if (suppressEraseClick) {
         suppressEraseClick = false;
@@ -1671,9 +1783,8 @@
   function onBoardKey(e) {
     if (!game || selected < 0) return;
     const target = e.target;
-    const isCell = target instanceof Element && target.closest('.sdk-cell');
-    if (!isCell && !e.key.startsWith('Arrow')) return;
     if (target instanceof Element && target.closest('select, input, textarea, [contenteditable="true"]')) return;
+    if ((confirmDlg && confirmDlg.open) || (shareDlg && shareDlg.open)) return;
     const n = geo.n;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return undo(); }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1689,7 +1800,7 @@
       if (moves[e.key]) select(selected + moves[e.key], true);
       return;
     }
-    if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); return erase(); }
+    if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); return eraseSelected(); }
     if (e.key.toLowerCase() === 'n') return setNotesMode(!notesMode);
     if (!isSolved() && e.key.toLowerCase() === 'c') return check();
     if (!isSolved() && e.key.toLowerCase() === 'g') return setGuideMode(!(guideBtn && guideBtn.getAttribute('aria-pressed') === 'true'));
@@ -1712,7 +1823,7 @@
               <option value="zh">简体中文</option>
             </select>
           </label>
-          <button type="button" class="sound-toggle" data-act="sound" aria-pressed="false" aria-label="${t('soundOn')}" role="switch">
+          <button type="button" class="sound-toggle" data-act="sound" aria-checked="false" aria-label="${t('soundOn')}" role="switch">
             <span>${t('sound')}</span>
             <span class="sound-toggle-track" aria-hidden="true">
               <span class="sound-toggle-thumb"></span>
@@ -1722,7 +1833,7 @@
         </span>
       </div>
       <div class="sdk-play">
-        <section class="sdk-companion" aria-label="Kitchen helper" data-mood="idle">
+        <section class="sdk-companion" aria-label="${t('companionAria')}" data-mood="idle">
           <svg class="sdk-kitchen-backdrop" viewBox="0 0 600 160" preserveAspectRatio="none" aria-hidden="true">
             <rect width="600" height="160" fill="#eee3c8"/>
             <rect width="600" height="8" fill="#6b493d"/>
@@ -1762,7 +1873,7 @@
             <rect x="493" y="126" width="54" height="15" rx="4" fill="#414e4d"/>
             <path d="M499 125c-6-9 6-8 1-17M519 125c-6-9 6-8 1-17M539 125c-6-9 6-8 1-17" fill="none" stroke="#fff9ec" stroke-width="3"/>
           </svg>
-          <img class="sdk-companion-character" src="./assets/kitchen-companion.png" alt="Pixel-art portrait of the smiling, silver-haired subject wearing glasses">
+          <img class="sdk-companion-character" src="./assets/kitchen-companion.png" alt="${t('companionAlt')}">
           <svg class="sdk-companion-blink" viewBox="0 0 768 768" aria-hidden="true">
             <path d="M224 374h12v-5h18v-4h46v4h17v5h10v18h-8v8h-18v4h-47v-4h-18v-5h-10zM435 374h12v-5h18v-4h46v4h17v5h10v18h-8v8h-18v4h-47v-4h-18v-5h-10z" fill="#f7b986"/>
             <path d="M232 390h14v-4h16v-4h20v-2h18v3h14v4h10v5h-12v-4h-15v-3h-14v3h-18v4h-17v4h-16zM443 390h14v-4h16v-4h20v-2h18v3h14v4h10v5h-12v-4h-15v-3h-14v3h-18v4h-17v4h-16z" fill="#71384a"/>
@@ -1784,7 +1895,7 @@
         </div>
         <div class="sdk-board" role="group"></div>
         <p class="sdk-status visually-hidden" role="status"></p>
-        <div class="sdk-pad" role="group" aria-label="Numbers"></div>
+        <div class="sdk-pad" role="group" aria-label="${t('padAria')}"></div>
         <div class="sdk-tools">
           <button type="button" class="btn btn-sm" data-act="notes" aria-pressed="false">${t('notes')}</button>
           <button type="button" class="btn btn-sm" data-act="undo">${t('undo')}</button>
@@ -1835,6 +1946,7 @@
     };
     statusEl = dialog.querySelector('.sdk-status');
     notesBtn = dialog.querySelector('[data-act="notes"]');
+    undoBtn = dialog.querySelector('[data-act="undo"]');
     newBtn = dialog.querySelector('[data-act="new"]');
     soundBtn = dialog.querySelector('[data-act="sound"]');
     guideBtn = dialog.querySelector('[data-act="guide"]');
@@ -1847,8 +1959,10 @@
     if (STANDALONE) dialog.querySelector('[data-act="close"]').remove();
     langSelect.value = currentLang;
     langSelect.addEventListener('change', (e) => setLanguage(e.target.value));
-    setSound(soundOn);
+    setSound(soundOn, false);
     setLanguage(currentLang);
+    document.addEventListener('pointerdown', unlockAudio, { capture: true, passive: true });
+    document.addEventListener('keydown', unlockAudio, { capture: true, passive: true });
     eraseBtn.addEventListener('pointerdown', onPointerHold);
     eraseBtn.addEventListener('pointerup', onPointerHold);
     eraseBtn.addEventListener('pointercancel', onPointerHold);
@@ -1860,16 +1974,24 @@
     dialog.addEventListener('close', () => {
       window.removeEventListener('resize', sizeBoard);
       pauseClock();
+      stopAmbientLoop();
       saveGame();
     });
     clockTimer = setInterval(renderMeta, 1000);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => sizeBoard());
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) { pauseClock(); saveGame(); } else resumeClock();
+      if (document.hidden) {
+        pauseClock();
+        stopAmbientLoop();
+        saveGame();
+      } else {
+        resumeClock();
+        if (soundOn && audioUnlocked && dialog.open) startAmbientLoop();
+      }
     });
     window.addEventListener('blur', () => { pauseClock(); saveGame(); });
     window.addEventListener('focus', resumeClock);
-    window.addEventListener('pagehide', () => { pauseClock(); saveGame(); });
+    window.addEventListener('pagehide', () => { pauseClock(); stopAmbientLoop(); saveGame(); });
     window.addEventListener('hashchange', onSharedHash);
   }
 
@@ -1879,7 +2001,7 @@
     if (STANDALONE) dialog.show();
     else dialog.showModal();
     window.addEventListener('resize', sizeBoard);
-    if (soundOn) startAmbientLoop();
+    if (soundOn && audioUnlocked) startAmbientLoop();
     if (!game) return start();
     sizeBoard();
     resumeClock();
@@ -1900,6 +2022,7 @@
   if (!trigger) return;
   let taps = 0;
   let lastTap = 0;
+  let reloadTimer = 0;
   function forceReloadBuild() {
     const url = new URL(location.href);
     url.searchParams.set('buildReload', String(Date.now()));
@@ -1908,18 +2031,26 @@
   }
   trigger.addEventListener('click', () => {
     const now = Date.now();
-    if (now - lastTap <= DOUBLE_TAP_MS) {
+    clearTimeout(reloadTimer);
+    reloadTimer = 0;
+    if (now - lastTap <= TAP_GAP_MS) {
       taps += 1;
-      if (taps === 2) {
-        forceReloadBuild();
-        return;
-      }
     } else {
       taps = 1;
     }
+    const quickDouble = taps === 2 && (now - lastTap <= DOUBLE_TAP_MS);
     lastTap = now;
-    if (taps < TAPS_TO_OPEN) return;
-    taps = 0;
-    openSudoku();
+    if (taps >= TAPS_TO_OPEN) {
+      taps = 0;
+      openSudoku();
+      return;
+    }
+    if (quickDouble) {
+      reloadTimer = setTimeout(() => {
+        reloadTimer = 0;
+        taps = 0;
+        forceReloadBuild();
+      }, DOUBLE_TAP_MS + 50);
+    }
   });
 })();

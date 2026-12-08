@@ -164,10 +164,10 @@ body:has(.sdk[open]) { overflow: hidden; }
   background: var(--surface); box-shadow: 0 1px 2px rgba(17, 17, 17, 0.2);
   transition: transform 150ms ease;
 }
-.sound-toggle[aria-pressed="true"] .sound-toggle-track {
+.sound-toggle[aria-checked="true"] .sound-toggle-track {
   background: var(--green); border-color: var(--ink);
 }
-.sound-toggle[aria-pressed="true"] .sound-toggle-thumb { transform: translateX(14px); }
+.sound-toggle[aria-checked="true"] .sound-toggle-thumb { transform: translateX(14px); }
 .sound-toggle:focus-visible {
   outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 8px;
 }
@@ -422,7 +422,7 @@ body:has(.sdk[open]) { overflow: hidden; }
   .sdk-footer { margin-top: auto; padding-top: var(--s1); }
 }
 @media (pointer: coarse) {
-  .sdk .btn { min-height: 44px; }
+  .sdk .btn, .sdk-level { min-height: 44px; }
 }
 /* Short windows (a 768-pixel-high laptop): a shorter banner leaves room for the board. */
 @media (min-width: 768px) and (max-height: 820px) {

@@ -24,8 +24,7 @@ progress asks first.
 | G | Turn Guide on or off |
 | Ctrl+Z (Cmd+Z on a Mac) | Undo |
 
-Letter and number keys work while a cell is focused. The arrow keys work anywhere in the
-game window except in text boxes and dropdowns.
+Keyboard shortcuts work anywhere in the game window except in text boxes, dropdowns, and pop-up dialogs.
 
 ## Files
 

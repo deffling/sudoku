@@ -158,27 +158,6 @@
     return { digits: m[1], beat: tm ? Number(tm[1]) : 0 };
   }
 
-  // Turns a parsed puzzle into a game, or null unless it is sound: the givens
-  // do not clash and there is exactly one solution (the same proof as a made puzzle).
-  function buildSharedGame(parsed) {
-    const cells = [...parsed.digits].map(ch => Number(ch) - 1);
-    const clues = cells.filter(v => v >= 0).length;
-    if (clues < 17) return null;
-    if (cells.some((v, i) => v >= 0 && geo.peers[i].some(j => cells[j] === v))) return null;
-    const solution = [];
-    if (countSolutions(cells, geo, solution) !== 1) return null;
-    return {
-      puzzle: cells,
-      solution,
-      values: [...cells],
-      notes: new Array(cells.length).fill(0),
-      difficulty: clues >= 42 ? 'easy' : clues <= 33 ? 'hard' : 'medium',
-      elapsed: 0,
-      mistakes: 0,
-      beat: parsed.beat,
-    };
-  }
-
   // Easy, Medium or Hard from the number of clues left.
   function classifyDifficulty(clues) {
     return clues >= 42 ? 'easy' : clues <= 33 ? 'hard' : 'medium';
