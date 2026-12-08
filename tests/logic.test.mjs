@@ -347,3 +347,81 @@ test('findHint: soundness on generated Hard puzzles', () => {
   }
 });
 
+test('findHint: ranks 1-blocker Hidden Single ahead of multi-unit Naked Single, then cascades to Full House', () => {
+  const code =
+    '002006749' +
+    '010040080' +
+    '097000630' +
+    '000000500' +
+    '000320004' +
+    '609800120' +
+    '078000010' +
+    '000004007' +
+    '164000050';
+  const values = [...code].map(ch => Number(ch) - 1);
+
+  // Move 1: 1 in row 2 (R2C2 = index 10) blocks R2C7 and R2C9 in box 3 -> Hidden Single 1 at R3C9 (index 26).
+  const h1 = Logic.findHint(values, geo);
+  assert.ok(h1);
+  assert.equal(h1.kind, 'hiddenSingle');
+  assert.equal(h1.fullHouse, false);
+  assert.equal(h1.index, 26); // row 3, col 9
+  assert.equal(h1.value, 0);  // digit 1
+  assert.deepEqual(h1.blockers, [10]); // R2C2 only
+  assert.deepEqual(h1.blockedCells, [15, 17]); // R2C7, R2C9
+
+  // Apply Move 1 -> Move 2: 5 in col 7 (R4C7 = index 33) blocks R2C7 -> Hidden Single 5 at R2C9 (index 17).
+  values[h1.index] = h1.value;
+  const h2 = Logic.findHint(values, geo);
+  assert.ok(h2);
+  assert.equal(h2.kind, 'hiddenSingle');
+  assert.equal(h2.fullHouse, false);
+  assert.equal(h2.index, 17); // row 2, col 9
+  assert.equal(h2.value, 4);  // digit 5
+  assert.deepEqual(h2.blockers, [33]); // R4C7 only
+
+  // Apply Move 2 -> Move 3: Full House 2 at R2C7 (index 15), last empty cell in box 3.
+  values[h2.index] = h2.value;
+  const h3 = Logic.findHint(values, geo);
+  assert.ok(h3);
+  assert.equal(h3.kind, 'hiddenSingle');
+  assert.equal(h3.fullHouse, true);
+  assert.equal(h3.index, 15); // row 2, col 7
+  assert.equal(h3.value, 1);  // digit 2
+  assert.deepEqual(h3.blockers, []);
+});
+
+test('findHint: Naked Single proof drops redundant units and duplicate blockers', () => {
+  // Put a Naked Single at R2C7 (index 15) where Box 3 has {3,4,6,7,8,9}, Col 7 has {1,5},
+  // AND Row 2 ALSO has duplicate {1,4}. Keep R2C9 & R3C9 filled? No, leave other cells open without creating
+  // any Full House or Hidden Single by constructing candidates directly with `values` + `eliminated` = null?
+  // Simplest: place digits only around R2C7 so R2C7 is the sole Single on the board!
+  const values = new Array(81).fill(-1);
+  // Box 3: 7,4,9 in row 1; 8 at R2C8; 6,3 in row 3 -> 6 digits {3,4,6,7,8,9}
+  values[6] = 6; values[7] = 3; values[8] = 8;
+  values[16] = 7;
+  values[24] = 5; values[25] = 2;
+  // Col 7: 5 at R4C7 (index 33), 1 at R6C7 (index 51) -> remaining 2 digits {1,5}
+  values[33] = 4;
+  values[51] = 0;
+  // Redundant duplicates in Row 2: 1 at R2C2 (index 10) and 4 at R2C5 (index 13)
+  // Wait: 1 at R2C2 would make 1 a Hidden Single at R3C9! So put 1 at R2C2 only if R3C9 is blocked differently?
+  // Instead, leave R2C9 & R3C9 open and don't put 1 in Row 2; put duplicate 4 (index 13) and duplicate 5 (index 10) in Row 2,
+  // and place 2 at R5C9 (index 44)? No, even simpler: put duplicate 4 (R2C5) and duplicate 6 (R2C2) in Row 2!
+  // Neither 4 nor 6 is missing from Box 3, so Box 3 has NO Hidden Single for 1, 2, or 5!
+  values[10] = 5; // duplicate 6 in Row 2
+  values[13] = 3; // duplicate 4 in Row 2
+
+  const hint = Logic.findHint(values, geo);
+  assert.ok(hint);
+  assert.equal(hint.kind, 'nakedSingle');
+  assert.equal(hint.index, 15); // R2C7
+  assert.equal(hint.value, 1);  // digit 2
+  // Minimal proof should pick ONLY Box 3 (6 digits) + Col 7 (2 digits), dropping Row 2 & its duplicates!
+  assert.equal(hint.proofUnits.length, 2);
+  assert.equal(hint.blockers.length, 8);
+  assert.equal(new Set(hint.blockers.map(i => values[i])).size, 8, 'one witness per ruled-out digit');
+  assert.ok(!hint.blockers.includes(10) && !hint.blockers.includes(13), 'redundant Row 2 duplicates excluded');
+});
+
+

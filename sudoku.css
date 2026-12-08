@@ -197,9 +197,10 @@ body:has(.sdk[open]) { overflow: hidden; }
 .sdk-cell.sdk-conflict { background: var(--error-bg); color: var(--error); }
 .sdk-cell.sdk-selected { background: var(--green); color: var(--ink); box-shadow: inset 0 0 0 2px rgba(24, 36, 26, 0.22); }
 .sdk-cell.sdk-selected.sdk-conflict { background: var(--error-bg); color: var(--error); box-shadow: inset 0 0 0 2px var(--error); }
+.sdk-cell.sdk-hint-sightline { background: var(--green-tint); }
 .sdk-cell.sdk-hint-unit { background: var(--green-tint); }
 .sdk-cell.sdk-hint-target { background: var(--green); color: var(--ink); box-shadow: inset 0 0 0 3px var(--green-text); }
-.sdk-cell.sdk-hint-blocker { box-shadow: inset 0 0 0 2px var(--green-text); }
+.sdk-cell.sdk-hint-blocker { background: var(--green-tint); box-shadow: inset 0 0 0 2px var(--green-text); }
 .sdk-hint-candidates {
   position: absolute; inset: 0; display: grid; grid-template-columns: repeat(var(--note-cols), 1fr);
   width: 100%; height: 100%; padding: 1px; background: var(--green-tint); color: var(--muted);
@@ -214,6 +215,7 @@ body:has(.sdk[open]) { overflow: hidden; }
   border-radius: 50%; background: var(--error-bg); color: var(--error);
   font-weight: 700; text-decoration: line-through;
 }
+.sdk-hint-candidates .sdk-hint-candidate-ruled { color: var(--muted); opacity: 0.45; text-decoration: line-through; }
 .sdk-cell { position: relative; }
 .sdk-cell.sdk-focus-pulse { animation: sdk-focus-pulse 220ms ease-out; }
 @keyframes sdk-focus-pulse {
@@ -382,6 +384,12 @@ body:has(.sdk[open]) { overflow: hidden; }
   border-color: var(--ink);
   color: var(--ink);
   box-shadow: inset 0 0 0 1px rgba(17, 17, 17, 0.08);
+}
+.sdk-key.is-ruled-out {
+  opacity: 0.35;
+}
+.sdk-key.is-ruled-out .sdk-key-sym {
+  text-decoration: line-through;
 }
 
 /* Delight: one-shot animations, restarted by sudoku.js. */

@@ -254,6 +254,153 @@
     return { valid: true, placement: found };
   }
 
+  function buildHiddenSingleProof(target, value, unit, values, geo, units) {
+    const { n, row, col, box } = geo;
+    const others = unit.cells.filter(j => values[j] < 0 && j !== target);
+    if (!others.length) {
+      return {
+        fullHouse: true,
+        blockers: [],
+        blockerUnits: [],
+        blockedCells: [],
+        sightlines: [...unit.cells],
+        effort: 0,
+      };
+    }
+    const candidates = [];
+    for (let b = 0; b < values.length; b++) {
+      if (values[b] !== value) continue;
+      const covers = others.filter(j => row[j] === row[b] || col[j] === col[b] || box[j] === box[b]);
+      if (!covers.length) continue;
+      let via;
+      if (unit.type === 2) {
+        via = covers.every(j => row[j] === row[b]) ? { type: 0, index: row[b] } : { type: 1, index: col[b] };
+      } else if (unit.type === 0) {
+        via = covers.every(j => col[j] === col[b]) ? { type: 1, index: col[b] } : { type: 2, index: box[b] };
+      } else {
+        via = covers.every(j => row[j] === row[b]) ? { type: 0, index: row[b] } : { type: 2, index: box[b] };
+      }
+      const dist = Math.abs(row[b] - row[target]) + Math.abs(col[b] - col[target]);
+      candidates.push({ b, covers, via, dist });
+    }
+
+    const uncovered = new Set(others);
+    const chosen = [];
+    while (uncovered.size) {
+      let best = null;
+      let bestGain = 0;
+      for (const cand of candidates) {
+        if (chosen.includes(cand)) continue;
+        const gain = cand.covers.filter(j => uncovered.has(j)).length;
+        if (!gain) continue;
+        if (
+          gain > bestGain ||
+          (gain === bestGain && (
+            (cand.via.type < 2) > (best.via.type < 2) ||
+            ((cand.via.type < 2) === (best.via.type < 2) && (cand.dist < best.dist || (cand.dist === best.dist && cand.b < best.b)))
+          ))
+        ) {
+          best = cand;
+          bestGain = gain;
+        }
+      }
+      if (!best) break;
+      chosen.push(best);
+      best.covers.forEach(j => uncovered.delete(j));
+    }
+
+    const sightlines = new Set(unit.cells);
+    const seenVia = new Set();
+    const blockerUnits = [];
+    for (const { b, covers, via } of chosen) {
+      const key = `${via.type}:${via.index}`;
+      if (!seenVia.has(key)) {
+        seenVia.add(key);
+        blockerUnits.push(via);
+      }
+      if (via.type === 0) {
+        const cols = [col[b], ...covers.map(j => col[j])];
+        const cMin = Math.min(...cols), cMax = Math.max(...cols);
+        for (let c = cMin; c <= cMax; c++) sightlines.add(via.index * n + c);
+      } else if (via.type === 1) {
+        const rows = [row[b], ...covers.map(j => row[j])];
+        const rMin = Math.min(...rows), rMax = Math.max(...rows);
+        for (let r = rMin; r <= rMax; r++) sightlines.add(r * n + via.index);
+      } else {
+        units.boxes[via.index].cells.forEach(j => sightlines.add(j));
+      }
+    }
+
+    const blockers = chosen.map(c => c.b);
+    return {
+      fullHouse: false,
+      blockers,
+      blockerUnits,
+      blockedCells: others,
+      sightlines: [...sightlines],
+      effort: blockers.length || (others.length + 1),
+    };
+  }
+
+  function buildNakedSingleProof(target, values, geo, units) {
+    const { n, row, col, box } = geo;
+    const rawUnits = [units.boxes[box[target]], units.rows[row[target]], units.cols[col[target]]].map(u => {
+      let mask = 0;
+      const cellByDigit = new Map();
+      for (const j of u.cells) {
+        const v = values[j];
+        if (v >= 0) {
+          mask |= 1 << v;
+          if (!cellByDigit.has(v)) cellByDigit.set(v, j);
+        }
+      }
+      return { unit: u, mask, count: bitCount(mask), cellByDigit };
+    });
+
+    const totalMask = rawUnits.reduce((m, p) => m | p.mask, 0);
+    const subsets = [
+      [rawUnits[0]], [rawUnits[1]], [rawUnits[2]],
+      [rawUnits[0], rawUnits[1]], [rawUnits[0], rawUnits[2]], [rawUnits[1], rawUnits[2]],
+      [rawUnits[0], rawUnits[1], rawUnits[2]],
+    ];
+    let bestSet = rawUnits;
+    let bestKey = null;
+    for (const sub of subsets) {
+      const covered = sub.reduce((m, p) => m | p.mask, 0);
+      if (covered !== totalMask) continue;
+      const hasBox = sub.some(p => p.unit.type === 2) ? 0 : 1;
+      const maxCount = Math.max(...sub.map(p => p.count));
+      const key = [sub.length, hasBox, -maxCount];
+      if (!bestKey || key[0] < bestKey[0] || (key[0] === bestKey[0] && (key[1] < bestKey[1] || (key[1] === bestKey[1] && key[2] < bestKey[2])))) {
+        bestSet = sub;
+        bestKey = key;
+      }
+    }
+
+    const ordered = [...bestSet].sort((a, b) => b.count - a.count || (a.unit.type === 2 ? -1 : b.unit.type === 2 ? 1 : a.unit.type - b.unit.type));
+    let remaining = totalMask;
+    const blockers = [];
+    const proofUnits = [];
+    const sightlines = new Set();
+    for (const entry of ordered) {
+      const contrib = entry.mask & remaining;
+      if (!contrib) continue;
+      remaining &= ~contrib;
+      const digits = bitsToValues(contrib, n);
+      for (const d of digits) blockers.push(entry.cellByDigit.get(d));
+      proofUnits.push({ type: entry.unit.type, index: entry.unit.index, digits });
+      entry.unit.cells.forEach(j => sightlines.add(j));
+    }
+
+    return {
+      blockers,
+      proofUnits,
+      sightlines: [...sightlines],
+      effort: proofUnits.length || 3,
+      primaryCount: proofUnits[0]?.digits.length || 0,
+    };
+  }
+
   // Finds the next logical deduction on the board:
   //   Tier 0: Naked Single, Hidden Single
   //   Tier 1: Pointing Pair / Triple (Locked Candidates Type 1)
@@ -289,13 +436,25 @@
 
     const units = buildUnits(geo);
 
-    // ── Tier 0: Naked Singles & Hidden Singles ──
+    // ── Tier 0: Full House, Hidden Singles, and Naked Singles (ranked by human scanning effort) ──
+    // Rank 0: Full House (last empty cell in a row, column, or box)
+    // Rank 1: Hidden Single (fewest external blockers first; box preferred over row/col on ties)
+    // Rank 2: Naked Single (fewest covering peer units first; most filled primary unit on ties)
+    const unitPref = type => (type === 2 ? 0 : type === 0 ? 1 : 2);
+    const compareSingle = (a, b) =>
+      a.rank - b.rank ||
+      a.effort - b.effort ||
+      a.unitPref - b.unitPref ||
+      b.filled - a.filled ||
+      Number(b.selected) - Number(a.selected) ||
+      a.i - b.i;
+
     const deductions = new Map();
-    const addSingle = (i, value, score, type, reason) => {
-      const current = deductions.get(i);
-      if (current && current.value !== value) return false;
-      if (!current || score > current.score || (score === current.score && type < current.type)) {
-        deductions.set(i, { i, value, score, type, reason, selected: i === selected });
+    const addSingle = (cand) => {
+      const current = deductions.get(cand.i);
+      if (current && current.value !== cand.value) return false;
+      if (!current || compareSingle(cand, current) < 0) {
+        deductions.set(cand.i, cand);
       }
       return true;
     };
@@ -303,11 +462,17 @@
     for (const i of open) {
       if ((options[i] & (options[i] - 1)) === 0) {
         const value = Math.log2(options[i]);
-        const cellUnits = [units.rows[row[i]], units.cols[col[i]], units.boxes[box[i]]];
-        const bestUnit = cellUnits
-          .map(u => ({ score: u.cells.filter(j => values[j] >= 0).length, type: u.type }))
-          .sort((a, b) => b.score - a.score || a.type - b.type)[0];
-        if (!addSingle(i, value, bestUnit.score, bestUnit.type, { kind: 'nakedSingle' })) return null;
+        const proof = buildNakedSingleProof(i, values, geo, units);
+        if (!addSingle({
+          i,
+          value,
+          rank: 2,
+          effort: proof.effort,
+          unitPref: proof.proofUnits[0] ? unitPref(proof.proofUnits[0].type) : 3,
+          filled: proof.primaryCount,
+          selected: i === selected,
+          reason: { kind: 'nakedSingle', proof },
+        })) return null;
       }
     }
 
@@ -319,8 +484,23 @@
         const locs = unit.cells.filter(i => values[i] < 0 && (options[i] & bit));
         if (!locs.length) return null;
         if (locs.length === 1) {
-          if (!addSingle(locs[0], v, filled, unit.type, {
-            kind: 'hiddenSingle', unitType: unit.type, unitIndex: unit.index, cells: unit.cells,
+          const proof = buildHiddenSingleProof(locs[0], v, unit, values, geo, units);
+          if (!addSingle({
+            i: locs[0],
+            value: v,
+            rank: proof.fullHouse ? 0 : 1,
+            effort: proof.effort,
+            unitPref: unitPref(unit.type),
+            filled,
+            selected: locs[0] === selected,
+            reason: {
+              kind: 'hiddenSingle',
+              fullHouse: proof.fullHouse,
+              unitType: unit.type,
+              unitIndex: unit.index,
+              cells: unit.cells,
+              proof,
+            },
           })) return null;
         }
       }
@@ -330,14 +510,10 @@
       const inferred = [...deductions.values()];
       const filtered = skipSelected ? inferred.filter(h => h.i !== selected) : inferred;
       const source = filtered.length ? filtered : inferred;
-      source.sort((a, b) =>
-        b.score - a.score ||
-        Number(b.selected) - Number(a.selected) ||
-        a.type - b.type ||
-        a.i - b.i
-      );
+      source.sort(compareSingle);
       const best = source[0];
       const isNaked = best.reason.kind === 'nakedSingle';
+      const proof = best.reason.proof;
       const placement = {
         kind: best.reason.kind,
         index: best.i,
@@ -347,15 +523,20 @@
       };
       return {
         kind: best.reason.kind,
+        fullHouse: !isNaked && Boolean(best.reason.fullHouse),
         index: best.i,
         value: best.value,
         values: [best.value],
         unitType: placement.unitType,
         unitIndex: placement.unitIndex,
-        cells: isNaked ? [best.i] : best.reason.cells,
+        cells: isNaked ? [best.i] : [best.i, ...proof.blockedCells],
+        sightlines: proof.sightlines,
         focusCells: [],
         focusMask: 0,
-        blockers: isNaked ? peers[best.i].filter(j => values[j] >= 0) : [],
+        blockers: proof.blockers,
+        blockerUnits: isNaked ? [] : proof.blockerUnits,
+        blockedCells: isNaked ? [] : proof.blockedCells,
+        proofUnits: isNaked ? proof.proofUnits : [],
         eliminations: [],
         placement,
         options,

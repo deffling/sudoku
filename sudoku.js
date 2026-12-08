@@ -52,6 +52,10 @@
       hintRow: 'Only place for {value} in row {unit} is column {col}.',
       hintColumn: 'Only place for {value} in column {unit} is row {row}.',
       hintBox: 'Only place for {value} in box {unit} is row {row}, column {col}.',
+      hintFullHouse: 'Only {value} is missing from {unit}, so it goes in row {row}, column {col}.',
+      hintHiddenBlocked: '{value} in {blockers} blocks the other cells in {unit} — so {value} goes in row {row}, column {col}.',
+      hintUnitHas: '{unit} has {digits}',
+      hintNakedProof: '{proof} — only {value} can go in row {row}, column {col}.',
       hintUnitRow: 'row {n}',
       hintUnitCol: 'column {n}',
       hintUnitBox: 'box {n}',
@@ -140,6 +144,10 @@
       hintRow: '第 {unit} 行中，{value} 只能填在第 {col} 列。',
       hintColumn: '第 {unit} 列中，{value} 只能填在第 {row} 行。',
       hintBox: '第 {unit} 宫中，{value} 只能填在第 {row} 行第 {col} 列。',
+      hintFullHouse: '{unit}只差 {value}，所以第 {row} 行第 {col} 列填 {value}。',
+      hintHiddenBlocked: '{blockers}的 {value} 排除了{unit}其余空格，所以 {value} 只能填在第 {row} 行第 {col} 列。',
+      hintUnitHas: '{unit}已有 {digits}',
+      hintNakedProof: '{proof}，第 {row} 行第 {col} 列只能填 {value}。',
       hintUnitRow: '第 {n} 行',
       hintUnitCol: '第 {n} 列',
       hintUnitBox: '第 {n} 宫',
@@ -262,26 +270,58 @@
     return t(key, { n: index + 1 });
   }
 
+  function formatHintList(items) {
+    if (items.length < 2) return items[0] || '';
+    return `${items.slice(0, -1).join(t('hintListSep'))}${t('hintListAnd')}${items[items.length - 1]}`;
+  }
+
   function formatHintDigits(values) {
-    const labels = values.map(v => SYMBOLS[v]);
-    if (labels.length < 2) return labels[0] || '';
-    return `${labels.slice(0, -1).join(t('hintListSep'))}${t('hintListAnd')}${labels[labels.length - 1]}`;
+    return formatHintList(values.map(v => SYMBOLS[v]));
   }
 
   function renderHintReason(hint) {
     if (hint.kind === 'nakedSingle') {
-      return t('hintCell', {
-        value: SYMBOLS[hint.value],
-        row: geo.row[hint.index] + 1,
-        col: geo.col[hint.index] + 1,
-      });
+      const value = SYMBOLS[hint.value];
+      const row = geo.row[hint.index] + 1;
+      const col = geo.col[hint.index] + 1;
+      if (hint.proofUnits && hint.proofUnits.length) {
+        const clauses = hint.proofUnits.map(u => t('hintUnitHas', {
+          unit: formatHintUnit(u.type, u.index),
+          digits: u.digits.map(d => SYMBOLS[d]).join(currentLang === 'zh' ? '、' : ', '),
+        }));
+        let proof = formatHintList(clauses);
+        if (currentLang === 'en' && proof) proof = proof[0].toUpperCase() + proof.slice(1);
+        return t('hintNakedProof', { proof, value, row, col });
+      }
+      return t('hintCell', { value, row, col });
     }
     if (hint.kind === 'hiddenSingle') {
+      const value = SYMBOLS[hint.value];
+      const row = geo.row[hint.index] + 1;
+      const col = geo.col[hint.index] + 1;
+      if (hint.fullHouse) {
+        return t('hintFullHouse', {
+          value,
+          unit: formatHintUnit(hint.unitType, hint.unitIndex),
+          row,
+          col,
+        });
+      }
+      if (hint.blockerUnits && hint.blockerUnits.length) {
+        const blockers = formatHintList(hint.blockerUnits.map(u => formatHintUnit(u.type, u.index)));
+        return t('hintHiddenBlocked', {
+          value,
+          blockers,
+          unit: formatHintUnit(hint.unitType, hint.unitIndex),
+          row,
+          col,
+        });
+      }
       const key = ['hintRow', 'hintColumn', 'hintBox'][hint.unitType];
       return t(key, {
-        value: SYMBOLS[hint.value],
-        row: geo.row[hint.index] + 1,
-        col: geo.col[hint.index] + 1,
+        value,
+        row,
+        col,
         unit: hint.unitIndex + 1,
       });
     }
@@ -741,7 +781,7 @@
       selected = hint.index;
       renderBoard();
       cells[hint.index]?.focus();
-      setGuideKeyHighlight(hint.value);
+      setGuideKeyHighlight(hint.value, hint.ruledOutMask);
     }, 10000);
   }
 
@@ -1380,6 +1420,7 @@
       el.classList.toggle('sdk-same', highlightValue >= 0 && i !== selected && v === highlightValue);
       el.classList.toggle('sdk-conflict', clashes.has(i) || wrong.has(i));
       const hintCell = Boolean(hintVisual && hintVisual.cells.includes(i) && v < 0);
+      el.classList.toggle('sdk-hint-sightline', Boolean(hintVisual && hintVisual.sightlines.has(i)));
       el.classList.toggle('sdk-hint-unit', hintCell && i !== hintVisual.index);
       el.classList.toggle('sdk-hint-target', Boolean(hintVisual && hintVisual.index === i));
       el.classList.toggle('sdk-hint-blocker', Boolean(hintVisual && hintVisual.blockers.includes(i)));
@@ -1387,14 +1428,15 @@
 
       // Rebuild the content only when it changes: a new element would restart
       // a pop or shake that is still playing.
-      const hintMask = hintCell ? hintVisual.options[i] : 0;
+      const hintMask = hintCell ? (hintVisual.displayMap.get(i) ?? hintVisual.options[i]) : 0;
       const hintTarget = hintVisual?.index === i ? hintVisual.value : -1;
       const hintFocus = hintCell && hintVisual.focusSet.has(i) ? hintVisual.focusMask : 0;
       const hintElim = hintCell ? (hintVisual.elimMap.get(i) || 0) : 0;
-      const key = `${v}|${game.notes[i]}|${hintMask}|${hintTarget}|${hintFocus}|${hintElim}`;
+      const hintRuled = hintCell ? (hintVisual.ruledMap.get(i) || 0) : 0;
+      const key = `${v}|${game.notes[i]}|${hintMask}|${hintTarget}|${hintFocus}|${hintElim}|${hintRuled}`;
       if (el.dataset.key !== key) {
         el.dataset.key = key;
-        el.replaceChildren(...cellContent(v, game.notes[i], n, hintMask, hintTarget, hintFocus, hintElim));
+        el.replaceChildren(...cellContent(v, game.notes[i], n, hintMask, hintTarget, hintFocus, hintElim, hintRuled));
       }
       const content = v >= 0 ? SYMBOLS[v] : t('cellEmpty');
       el.setAttribute('aria-label', t('cellAria', {
@@ -1413,7 +1455,7 @@
   }
 
   // A cell's number, or its notes laid out like a small box, or nothing.
-  function cellContent(v, notes, n, hintMask = 0, hintValue = -1, hintFocus = 0, hintElim = 0) {
+  function cellContent(v, notes, n, hintMask = 0, hintValue = -1, hintFocus = 0, hintElim = 0, hintRuled = 0) {
     if (v >= 0) {
       const value = document.createElement('span');
       value.className = 'sdk-val';
@@ -1441,6 +1483,7 @@
           s.textContent = SYMBOLS[k];
           if (k === hintValue) s.className = 'sdk-hint-candidate-target';
           else if (hintElim & bit) s.className = 'sdk-hint-candidate-elim';
+          else if (hintRuled & bit) s.className = 'sdk-hint-candidate-ruled';
           else if (hintFocus & bit) s.className = 'sdk-hint-candidate-focus';
         }
         candidates.appendChild(s);
@@ -1450,15 +1493,22 @@
     return content;
   }
 
-  function setGuideKeyHighlight(symbol) {
+  function setGuideKeyHighlight(symbol, ruledOutMask = 0) {
     if (!pad) return;
     const keys = pad.querySelectorAll('.sdk-key');
-    keys.forEach((button) => button.classList.remove('is-guide'));
+    keys.forEach((button) => {
+      button.classList.remove('is-guide', 'is-ruled-out');
+      const k = Number(button.dataset.sym);
+      if (ruledOutMask & (1 << k)) button.classList.add('is-ruled-out');
+    });
     if (symbol === undefined) return;
     const highlighted = SYMBOLS.indexOf(String(symbol));
     if (highlighted < 0) return;
     const key = pad.querySelector(`.sdk-key[data-sym="${highlighted}"]`);
-    if (key) key.classList.add('is-guide');
+    if (key) {
+      key.classList.remove('is-ruled-out');
+      key.classList.add('is-guide');
+    }
   }
 
   function onNumberPadPointer(event) {
@@ -1507,7 +1557,7 @@
       selected = hint.index;
       renderBoard();
       cells[hint.index]?.focus();
-      setGuideKeyHighlight(hint.value);
+      setGuideKeyHighlight(hint.value, hint.ruledOutMask);
     }
   }
 
@@ -1530,22 +1580,44 @@
     const hasPlacement = Boolean(hint.placement);
     const focusIdx = hasPlacement ? hint.placement.index : hint.index;
     const value = hasPlacement ? SYMBOLS[hint.placement.value] : undefined;
+    const allBits = (1 << geo.n) - 1;
+    const elimMap = new Map(hint.eliminations.map(e => [e.index, e.mask]));
+    const displayMap = new Map();
+    const ruledMap = new Map();
+    let ruledOutMask = 0;
+
+    if (hint.kind === 'nakedSingle') {
+      ruledOutMask = allBits & ~(1 << hint.value);
+      displayMap.set(hint.index, allBits);
+      ruledMap.set(hint.index, ruledOutMask);
+    } else if (hint.kind === 'hiddenSingle') {
+      const bit = 1 << hint.value;
+      displayMap.set(hint.index, bit);
+      for (const idx of hint.blockedCells || []) {
+        displayMap.set(idx, bit);
+        elimMap.set(idx, bit);
+      }
+    }
+
     hintVisual = {
       index: hasPlacement ? hint.placement.index : -1,
       value: hasPlacement ? hint.placement.value : -1,
       cells: hint.cells,
+      sightlines: new Set(hint.sightlines || []),
       blockers: hint.blockers.length ? hint.blockers : hint.focusCells,
       focusSet: new Set(hint.focusCells),
       focusMask: hint.focusMask,
-      elimMap: new Map(hint.eliminations.map(e => [e.index, e.mask])),
+      elimMap,
+      displayMap,
+      ruledMap,
       options: hint.options,
     };
 
     const explanation = renderHintReason(hint);
     setStatus(t('hint', { reason: explanation }), false, 'helpful', { key: 'hint', hint });
-    setGuideKeyHighlight(value);
+    setGuideKeyHighlight(value, ruledOutMask);
     animate(cells[focusIdx], 'sdk-flash', 0);
-    return { index: focusIdx, value, row: geo.row[focusIdx] + 1, col: geo.col[focusIdx] + 1 };
+    return { index: focusIdx, value, ruledOutMask, row: geo.row[focusIdx] + 1, col: geo.col[focusIdx] + 1 };
   }
 
   function animateCompanionMood(mood) {
